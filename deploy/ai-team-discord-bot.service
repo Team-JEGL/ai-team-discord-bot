@@ -1,0 +1,27 @@
+# Example systemd *user* unit. Not installed by this repository's CI.
+# Install (Phase 6, after review):
+#   install -m 644 deploy/ai-team-discord-bot.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now ai-team-discord-bot
+#   loginctl enable-linger "$USER"   # keep running after SSH logout / start at boot
+[Unit]
+Description=AI Team Discord Bot (Cezar approvals)
+Documentation=https://github.com/Team-JEGL/ai-team-discord-bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/AI/tools/ai-team-discord-bot
+EnvironmentFile=%h/.config/ai-team-discord-bot/credentials.env
+Environment=NODE_ENV=production
+# Use the absolute path of the node binary on the host (e.g. the nvm install).
+ExecStart=/usr/bin/env node dist/main.js
+Restart=on-failure
+RestartSec=10
+# 78 = invalid configuration: do not crash-loop, fix the env file instead.
+RestartPreventExitStatus=78
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

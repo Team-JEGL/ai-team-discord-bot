@@ -1,0 +1,26 @@
+{
+  "messages": [
+    { "id": "n-1", "seq": 10, "at": "2026-12-06T10:00:00.000Z", "kind": "notice", "text": "Manager started" },
+    { "id": "u-1", "seq": 11, "at": "2026-12-06T10:01:00.000Z", "kind": "user", "text": "merge when ready" },
+    {
+      "id": "c-1", "seq": 12, "at": "2026-12-06T10:02:00.000Z", "kind": "assistant", "text": "Proposed.",
+      "turn": "chat", "streaming": false, "commands": []
+    },
+    {
+      "id": "7f0c3a52-1111-4222-8333-944455556666", "seq": 13, "at": "2026-12-06T10:03:00.000Z", "kind": "action",
+      "action": { "type": "merge-pr", "projectId": "ai-team-discord-bot", "number": 7, "title": "feat: approvals", "method": "squash", "headSha": "0123456789abcdef0123456789abcdef01234567" },
+      "reason": "Independent review approved; CI green on HEAD.", "status": "pending"
+    },
+    {
+      "id": "a2", "seq": 14, "at": "2026-12-06T10:04:00.000Z", "kind": "action",
+      "action": { "type": "enable-automation", "projectId": "ai-team", "automationId": "auto-1" },
+      "status": "pending"
+    },
+    {
+      "id": "a3", "seq": 15, "at": "2026-12-06T10:05:00.000Z", "kind": "action",
+      "action": { "type": "merge-pr", "projectId": "infrastructure", "number": 3, "headSha": "fedcba9876543210fedcba9876543210fedcba98" },
+      "status": "done", "result": "Merged #3"
+    }
+  ],
+  "hasMore": true
+}

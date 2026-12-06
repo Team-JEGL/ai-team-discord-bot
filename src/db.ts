@@ -1,0 +1,303 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import type { ManagerActionStatus, MergePrCard } from './cezar/contract.js';
+
+/** `open`: buttons live · `claimed`: one decision in flight · `closed`: buttons disabled for good. */
+export type ApprovalPhase = 'open' | 'claimed' | 'closed';
+export type CardStatus = ManagerActionStatus | 'unknown';
+
+export interface ApprovalRow {
+  managerId: string;
+  actionId: string;
+  seq: number;
+  proposedAt: string;
+  projectId: string;
+  prNumber: number;
+  title: string | null;
+  method: string | null;
+  headSha: string | null;
+  reason: string | null;
+  cezarStatus: CardStatus;
+  result: string | null;
+  phase: ApprovalPhase;
+  closeReason: string | null;
+  claimId: string | null;
+  claimedBy: string | null;
+  claimedAt: string | null;
+  decision: 'approve' | 'reject' | null;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  discordChannelId: string | null;
+  discordMessageId: string | null;
+  prUrl: string | null;
+  updatedAt: string;
+}
+
+export interface ApprovalKey {
+  managerId: string;
+  actionId: string;
+}
+
+/** Card statuses only move forward: pending → running → done | failed | rejected. */
+const RANK: Record<CardStatus, number> = { pending: 0, running: 1, unknown: 1, done: 2, failed: 2, rejected: 2 };
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS approvals (
+  manager_id TEXT NOT NULL,
+  action_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  proposed_at TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  pr_number INTEGER NOT NULL,
+  title TEXT,
+  method TEXT,
+  head_sha TEXT,
+  reason TEXT,
+  cezar_status TEXT NOT NULL,
+  result TEXT,
+  phase TEXT NOT NULL DEFAULT 'open',
+  close_reason TEXT,
+  claim_id TEXT,
+  claimed_by TEXT,
+  claimed_at TEXT,
+  decision TEXT,
+  decided_by TEXT,
+  decided_at TEXT,
+  discord_channel_id TEXT,
+  discord_message_id TEXT,
+  pr_url TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (manager_id, action_id)
+);
+CREATE INDEX IF NOT EXISTS approvals_phase ON approvals(phase);
+CREATE TABLE IF NOT EXISTS approval_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  manager_id TEXT NOT NULL,
+  action_id TEXT NOT NULL,
+  at TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  event TEXT NOT NULL,
+  detail TEXT
+);
+CREATE INDEX IF NOT EXISTS approval_audit_key ON approval_audit(manager_id, action_id);
+CREATE TABLE IF NOT EXISTS kv (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+`;
+
+type SqlRow = Record<string, string | number | null>;
+
+function toRow(r: SqlRow): ApprovalRow {
+  const s = (k: string) => (r[k] === null || r[k] === undefined ? null : String(r[k]));
+  return {
+    managerId: String(r.manager_id),
+    actionId: String(r.action_id),
+    seq: Number(r.seq),
+    proposedAt: String(r.proposed_at),
+    projectId: String(r.project_id),
+    prNumber: Number(r.pr_number),
+    title: s('title'),
+    method: s('method'),
+    headSha: s('head_sha'),
+    reason: s('reason'),
+    cezarStatus: String(r.cezar_status) as CardStatus,
+    result: s('result'),
+    phase: String(r.phase) as ApprovalPhase,
+    closeReason: s('close_reason'),
+    claimId: s('claim_id'),
+    claimedBy: s('claimed_by'),
+    claimedAt: s('claimed_at'),
+    decision: s('decision') as ApprovalRow['decision'],
+    decidedBy: s('decided_by'),
+    decidedAt: s('decided_at'),
+    discordChannelId: s('discord_channel_id'),
+    discordMessageId: s('discord_message_id'),
+    prUrl: s('pr_url'),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+export class BotStore {
+  readonly db: DatabaseSync;
+
+  constructor(file: string) {
+    if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(file);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+    this.db.exec(SCHEMA);
+    if (file !== ':memory:') {
+      try {
+        fs.chmodSync(file, 0o600);
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+
+  shutdown(): void {
+    this.db.close();
+  }
+
+  get(key: ApprovalKey): ApprovalRow | undefined {
+    const r = this.db.prepare('SELECT * FROM approvals WHERE manager_id = ? AND action_id = ?').get(key.managerId, key.actionId) as SqlRow | undefined;
+    return r ? toRow(r) : undefined;
+  }
+
+  /**
+   * Insert a newly seen card or advance a known one. A status never moves
+   * backwards, so a late duplicate SSE frame cannot reopen a decided card.
+   */
+  upsertCard(managerId: string, card: MergePrCard, now: string): { row: ApprovalRow; isNew: boolean; statusChanged: boolean } {
+    const existing = this.get({ managerId, actionId: card.id });
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO approvals (manager_id, action_id, seq, proposed_at, project_id, pr_number, title, method, head_sha, reason,
+             cezar_status, result, phase, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+        )
+        .run(
+          managerId,
+          card.id,
+          card.seq,
+          card.at,
+          card.action.projectId,
+          card.action.number,
+          card.action.title ?? null,
+          card.action.method ?? null,
+          card.action.headSha ?? null,
+          card.reason ?? null,
+          card.status,
+          card.result ?? null,
+          now,
+          now,
+        );
+      this.audit({ managerId, actionId: card.id }, 'cezar', 'seen', `status=${card.status}`, now);
+      return { row: this.get({ managerId, actionId: card.id })!, isNew: true, statusChanged: false };
+    }
+    const forward = RANK[card.status] > RANK[existing.cezarStatus] || (existing.cezarStatus === 'unknown' && card.status !== 'pending');
+    const resultChanged = card.result !== undefined && card.result !== existing.result && RANK[card.status] >= RANK[existing.cezarStatus];
+    if (!forward && !resultChanged) return { row: existing, isNew: false, statusChanged: false };
+    const status = forward ? card.status : existing.cezarStatus;
+    this.db
+      .prepare('UPDATE approvals SET cezar_status = ?, result = ?, updated_at = ? WHERE manager_id = ? AND action_id = ?')
+      .run(status, card.result ?? existing.result, now, managerId, card.id);
+    if (forward) this.audit({ managerId, actionId: card.id }, 'cezar', 'status', `${existing.cezarStatus}->${status}`, now);
+    return { row: this.get({ managerId, actionId: card.id })!, isNew: false, statusChanged: forward };
+  }
+
+  setCezarStatus(key: ApprovalKey, status: CardStatus, now: string): void {
+    this.db.prepare('UPDATE approvals SET cezar_status = ?, updated_at = ? WHERE manager_id = ? AND action_id = ?').run(status, now, key.managerId, key.actionId);
+  }
+
+  setPrUrl(key: ApprovalKey, url: string, now: string): void {
+    this.db.prepare('UPDATE approvals SET pr_url = ?, updated_at = ? WHERE manager_id = ? AND action_id = ?').run(url, now, key.managerId, key.actionId);
+  }
+
+  setDiscordMessage(key: ApprovalKey, channelId: string, messageId: string, now: string): void {
+    this.db
+      .prepare('UPDATE approvals SET discord_channel_id = ?, discord_message_id = ?, updated_at = ? WHERE manager_id = ? AND action_id = ?')
+      .run(channelId, messageId, now, key.managerId, key.actionId);
+  }
+
+  /**
+   * Atomically take the single decision slot. Only one caller can move a row
+   * from `open` to `claimed`; a second click, a second process or a replayed
+   * interaction gets `undefined`.
+   */
+  claim(key: ApprovalKey, actor: string, decision: 'approve' | 'reject', now: string): string | undefined {
+    const claimId = randomUUID();
+    const res = this.db
+      .prepare(
+        `UPDATE approvals SET phase = 'claimed', claim_id = ?, claimed_by = ?, claimed_at = ?, decision = ?, updated_at = ?
+         WHERE manager_id = ? AND action_id = ? AND phase = 'open' AND cezar_status = 'pending'`,
+      )
+      .run(claimId, actor, now, decision, now, key.managerId, key.actionId);
+    if (Number(res.changes) !== 1) return undefined;
+    this.audit(key, actor, 'claim', decision, now);
+    return claimId;
+  }
+
+  /** Give the slot back (pre-checks refused before anything was sent to Cezar). */
+  releaseClaim(key: ApprovalKey, claimId: string, now: string, why: string): void {
+    const res = this.db
+      .prepare(
+        `UPDATE approvals SET phase = 'open', claim_id = NULL, claimed_by = NULL, claimed_at = NULL, decision = NULL, updated_at = ?
+         WHERE manager_id = ? AND action_id = ? AND claim_id = ? AND phase = 'claimed'`,
+      )
+      .run(now, key.managerId, key.actionId, claimId);
+    if (Number(res.changes) === 1) this.audit(key, 'bot', 'release', why, now);
+  }
+
+  /** A stale claim found after a restart, when Cezar still shows the card pending. */
+  releaseStaleClaim(key: ApprovalKey, now: string): void {
+    const res = this.db
+      .prepare(
+        `UPDATE approvals SET phase = 'open', claim_id = NULL, claimed_by = NULL, claimed_at = NULL, decision = NULL, updated_at = ?
+         WHERE manager_id = ? AND action_id = ? AND phase = 'claimed'`,
+      )
+      .run(now, key.managerId, key.actionId);
+    if (Number(res.changes) === 1) this.audit(key, 'bot', 'release', 'stale claim; card still pending in Cezar', now);
+  }
+
+  recordDecisionSent(key: ApprovalKey, actor: string, decision: 'approve' | 'reject', now: string): void {
+    this.db
+      .prepare('UPDATE approvals SET decided_by = ?, decided_at = ?, decision = ?, updated_at = ? WHERE manager_id = ? AND action_id = ?')
+      .run(actor, now, decision, now, key.managerId, key.actionId);
+    this.audit(key, actor, 'decision-sent', decision, now);
+  }
+
+  closeCard(key: ApprovalKey, reason: string, now: string): boolean {
+    const res = this.db
+      .prepare(`UPDATE approvals SET phase = 'closed', close_reason = ?, updated_at = ? WHERE manager_id = ? AND action_id = ? AND phase != 'closed'`)
+      .run(reason, now, key.managerId, key.actionId);
+    if (Number(res.changes) !== 1) return false;
+    this.audit(key, 'bot', 'close', reason, now);
+    return true;
+  }
+
+  listUnclosed(managerId: string): ApprovalRow[] {
+    return (this.db.prepare(`SELECT * FROM approvals WHERE manager_id = ? AND phase != 'closed' ORDER BY seq`).all(managerId) as SqlRow[]).map(toRow);
+  }
+
+  /** Closed rows whose Discord card has not caught up with a later status (e.g. running → done). */
+  listNonTerminal(managerId: string): ApprovalRow[] {
+    return (
+      this.db.prepare(`SELECT * FROM approvals WHERE manager_id = ? AND cezar_status IN ('pending','running','unknown') ORDER BY seq`).all(managerId) as SqlRow[]
+    ).map(toRow);
+  }
+
+  countByPhase(): Record<ApprovalPhase, number> {
+    const out: Record<ApprovalPhase, number> = { open: 0, claimed: 0, closed: 0 };
+    for (const r of this.db.prepare('SELECT phase, COUNT(*) AS n FROM approvals GROUP BY phase').all() as SqlRow[]) out[String(r.phase) as ApprovalPhase] = Number(r.n);
+    return out;
+  }
+
+  audit(key: ApprovalKey, actor: string, event: string, detail: string, now: string): void {
+    this.db
+      .prepare('INSERT INTO approval_audit (manager_id, action_id, at, actor, event, detail) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(key.managerId, key.actionId, now, actor, event, detail);
+  }
+
+  auditTrail(key: ApprovalKey): Array<{ at: string; actor: string; event: string; detail: string | null }> {
+    return (
+      this.db.prepare('SELECT at, actor, event, detail FROM approval_audit WHERE manager_id = ? AND action_id = ? ORDER BY id').all(key.managerId, key.actionId) as SqlRow[]
+    ).map((r) => ({ at: String(r.at), actor: String(r.actor), event: String(r.event), detail: r.detail === null ? null : String(r.detail) }));
+  }
+
+  getKv(key: string): string | undefined {
+    const r = this.db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as SqlRow | undefined;
+    return r ? String(r.value) : undefined;
+  }
+
+  setKv(key: string, value: string, now: string): void {
+    this.db
+      .prepare('INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+      .run(key, value, now);
+  }
+}

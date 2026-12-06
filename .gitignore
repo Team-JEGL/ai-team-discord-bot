@@ -155,3 +155,14 @@ vite.config.ts.timestamp-*
 .nx/cache
 .nx/workspace-data
 .nx/migrate-runs
+
+# ai-team-discord-bot
+# Cezar local state (worktrees, runs, artifacts) must never be committed.
+.ai/
+# Runtime SQLite databases and real environment files
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+data/
+credentials.env
