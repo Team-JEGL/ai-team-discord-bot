@@ -35,12 +35,13 @@ export interface ApprovalServiceOptions {
 export const REQUIRED_MERGE_METHOD = 'squash';
 
 export function isGithubUrl(url: string | null | undefined): url is string {
-  return typeof url === 'string' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url);
+  return typeof url === 'string' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url) && redact(url) === url;
 }
 
 /** Shorten only a real git object id; anything else is not echoed (it could be a secret prefix). */
 export function shortSha(sha: string | null | undefined): string {
-  return typeof sha === 'string' && /^[0-9a-f]{7,64}$/i.test(sha) ? sha.slice(0, 12) : '형식 오류';
+  // Redact the whole value first: a shortened prefix of a registered secret would no longer match the mask.
+  return typeof sha === 'string' && /^[0-9a-f]{7,64}$/i.test(sha) && redact(sha) === sha ? sha.slice(0, 12) : '형식 오류';
 }
 
 const TERMINAL = new Set(['done', 'failed', 'rejected']);

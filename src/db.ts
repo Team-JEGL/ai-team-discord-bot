@@ -163,6 +163,31 @@ export class BotStore {
    * (re)creates the render-version trigger.
    */
   private migrate(): void {
+    const userVersion = Number((this.db.prepare('PRAGMA user_version').get() as SqlRow).user_version);
+    if (userVersion < 2) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        // Re-read under the write lock: another connection may have migrated meanwhile.
+        const locked = Number((this.db.prepare('PRAGMA user_version').get() as SqlRow).user_version);
+        if (locked < 2) this.migrateToV2();
+        this.db.exec('PRAGMA user_version = 2; COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    this.db.exec(`
+      CREATE TRIGGER IF NOT EXISTS approvals_render_version
+      AFTER UPDATE OF cezar_status, result, phase, close_reason, claim_id, decision, decided_by, decided_at, pr_url ON approvals
+      FOR EACH ROW
+      BEGIN
+        UPDATE approvals SET render_version = OLD.render_version + 1 WHERE rowid = NEW.rowid;
+      END;
+    `);
+  }
+
+  /** v0/v1 → v2, inside one transaction; runs once per database. */
+  private migrateToV2(): void {
     const have = new Set((this.db.prepare('PRAGMA table_info(approvals)').all() as SqlRow[]).map((r) => String(r.name)));
     const add: Array<[string, string]> = [
       ['pr_url', 'TEXT'],
@@ -172,16 +197,7 @@ export class BotStore {
     ];
     for (const [name, type] of add) if (!have.has(name)) this.db.exec(`ALTER TABLE approvals ADD COLUMN ${name} ${type}`);
     if (have.has('needs_redraw')) this.db.exec('UPDATE approvals SET render_version = rendered_version + 1 WHERE needs_redraw = 1');
-    this.db.exec(`
-      DROP TRIGGER IF EXISTS approvals_render_version;
-      CREATE TRIGGER approvals_render_version
-      AFTER UPDATE OF cezar_status, result, phase, close_reason, claim_id, decision, decided_by, decided_at, pr_url ON approvals
-      FOR EACH ROW
-      BEGIN
-        UPDATE approvals SET render_version = OLD.render_version + 1 WHERE rowid = NEW.rowid;
-      END;
-      PRAGMA user_version = 2;
-    `);
+    this.db.exec('DROP TRIGGER IF EXISTS approvals_render_version');
   }
 
   get(key: ApprovalKey): ApprovalRow | undefined {
@@ -310,11 +326,14 @@ export class BotStore {
     return true;
   }
 
-  /** Record that `version` has been drawn. Never moves backwards, so a late stale edit cannot mark newer state as shown. */
+  /**
+   * Record the version of the edit that completed last. This deliberately may
+   * move backwards: when a stale edit lands after a newer one, Discord really
+   * shows the stale state, and the row must stay dirty until it is repaired
+   * (by the writer's own loop, or by reconcile after a crash or failure).
+   */
   markRendered(key: ApprovalKey, version: number): void {
-    this.db
-      .prepare('UPDATE approvals SET rendered_version = MAX(rendered_version, ?) WHERE manager_id = ? AND action_id = ?')
-      .run(version, key.managerId, key.actionId);
+    this.db.prepare('UPDATE approvals SET rendered_version = ? WHERE manager_id = ? AND action_id = ?').run(version, key.managerId, key.actionId);
   }
 
   listNeedsRedraw(managerId: string): ApprovalRow[] {

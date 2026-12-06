@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
+import { redact } from './log.js';
 
 /** Discord snowflake: 17–20 decimal digits. */
 const snowflake = z.string().trim().regex(/^\d{17,20}$/, 'must be a Discord snowflake (17-20 digits)');
@@ -22,7 +23,7 @@ export function isSafePublicLink(value: string | null | undefined): value is str
   if (typeof value !== 'string') return false;
   try {
     const url = new URL(value);
-    return url.protocol === 'https:' && url.username === '' && url.password === '' && url.search === '' && url.hash === '';
+    return url.protocol === 'https:' && url.username === '' && url.password === '' && url.search === '' && url.hash === '' && redact(value) === value;
   } catch {
     return false;
   }

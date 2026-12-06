@@ -136,3 +136,69 @@ describe('links and SHAs', () => {
     expect(json).not.toContain('evil.test');
   });
 });
+
+describe('third review round', () => {
+  it('a stale edit landing last whose repair fails stays dirty and reconcile repairs it', async () => {
+    const cezar = new FakeCezar();
+    const ch = new SharedChannel();
+    const store = new BotStore(':memory:');
+    const pa = new GatedPresenter(ch);
+    const a = svc(store, cezar, pa);
+    const c = cezar.add(card());
+    await a.reconcile();
+    let open!: () => void;
+    pa.gate = new Promise<void>((r) => (open = r));
+    const stalled = a.decide(c.id, 'approve', OWNER); // draws "claimed", stalls
+    await new Promise((r) => setTimeout(r, 10));
+    await svc(store, cezar, new GatedPresenter(ch)).onManagerMessage(MANAGER_ID, { ...c, status: 'rejected', result: 'Rejected' });
+    c.status = 'rejected';
+    // A's stale edit lands, then every further edit from A fails (e.g. process about to die).
+    // The stalled call already holds the original method; every later edit from A fails.
+    pa.update = async () => {
+      throw new Error('discord down');
+    };
+    open();
+    await stalled;
+    expect(ch.shown.get(c.id)!.statusLabel).not.toBe('거절됨');
+    expect(store.get({ managerId: MANAGER_ID, actionId: c.id })!.needsRedraw).toBe(true);
+    await svc(store, cezar, new GatedPresenter(ch)).reconcile();
+    expect(ch.shown.get(c.id)!.statusLabel).toBe('거절됨');
+    expect(store.get({ managerId: MANAGER_ID, actionId: c.id })!.needsRedraw).toBe(false);
+  });
+
+  it('drops a public link or PR link whose path carries a registered secret, and never shortens a hex secret', () => {
+    const secret = 'abcdef0123456789abcdef0123456789';
+    registerSecret(secret);
+    expect(shortSha(secret)).toBe('형식 오류');
+    const store = new BotStore(':memory:');
+    const c = card();
+    store.upsertCard(MANAGER_ID, c, NOW.toISOString());
+    const view = {
+      ...buildCardView(store.get({ managerId: MANAGER_ID, actionId: c.id })!, undefined),
+      cezarUrl: `https://cezar.example.test/${secret}`,
+      prUrl: `https://github.com/${secret}/repo/pull/7`,
+      headSha: secret,
+    };
+    const json = JSON.stringify(renderApprovalMessage(view, c.id).embeds[0]!.toJSON());
+    expect(json).not.toContain('abcdef01');
+  });
+
+  it('migrates a legacy needs_redraw database once, not on every restart', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-mig-'));
+    const file = path.join(dir, 'bot.db');
+    const s0 = new BotStore(file);
+    const c = card();
+    s0.upsertCard(MANAGER_ID, c, NOW.toISOString());
+    s0.db.exec("ALTER TABLE approvals ADD COLUMN needs_redraw INTEGER NOT NULL DEFAULT 0; UPDATE approvals SET needs_redraw = 1; PRAGMA user_version = 0;");
+    s0.shutdown();
+    const s1 = new BotStore(file);
+    const key = { managerId: MANAGER_ID, actionId: c.id };
+    expect(s1.get(key)!.needsRedraw).toBe(true);
+    s1.markRendered(key, s1.get(key)!.renderVersion);
+    s1.shutdown();
+    const s2 = new BotStore(file);
+    expect(s2.get(key)!.needsRedraw).toBe(false);
+    s2.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
