@@ -268,3 +268,22 @@ describe('fourth review round', () => {
     expect(decodeURIComponent(json)).not.toContain(secret);
   });
 });
+
+describe('fifth review round', () => {
+  it('sweeping an abandoned edit is atomic: a failure mid-sweep keeps the token for the next sweep', () => {
+    const store = new BotStore(':memory:');
+    const c = card();
+    store.upsertCard(MANAGER_ID, c, NOW.toISOString());
+    const key = { managerId: MANAGER_ID, actionId: c.id };
+    store.beginEdit(key, 'crashed', NOW.toISOString());
+    const later = new Date(NOW.getTime() + 10 * 60_000).toISOString();
+    const original = store.markRendered.bind(store);
+    store.markRendered = () => {
+      throw new Error('disk full');
+    };
+    expect(() => store.sweepAbandonedEdits('me', later)).toThrow('disk full');
+    store.markRendered = original;
+    expect(store.sweepAbandonedEdits('me', later)).toBe(1);
+    expect(store.get(key)!.needsRedraw).toBe(true);
+  });
+});

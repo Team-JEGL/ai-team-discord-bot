@@ -378,14 +378,22 @@ export class BotStore {
 
   /** Edits left by a crashed (or another, stalled) process past the lease: forget them and mark the card unknown. */
   sweepAbandonedEdits(currentOwner: string, olderThan: string): number {
-    const rows = this.db
-      .prepare('SELECT token, manager_id, action_id FROM render_edits WHERE owner != ? AND started_at < ?')
-      .all(currentOwner, olderThan) as SqlRow[];
-    for (const r of rows) {
-      this.db.prepare('DELETE FROM render_edits WHERE token = ?').run(String(r.token));
-      this.markRendered({ managerId: String(r.manager_id), actionId: String(r.action_id) }, -1);
+    // Select, mark dirty, then delete — in one write transaction, so an interruption never loses the repair.
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.db
+        .prepare('SELECT token, manager_id, action_id FROM render_edits WHERE owner != ? AND started_at < ?')
+        .all(currentOwner, olderThan) as SqlRow[];
+      for (const r of rows) {
+        this.markRendered({ managerId: String(r.manager_id), actionId: String(r.action_id) }, -1);
+        this.db.prepare('DELETE FROM render_edits WHERE token = ?').run(String(r.token));
+      }
+      this.db.exec('COMMIT');
+      return rows.length;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
-    return rows.length;
   }
 
   listNeedsRedraw(managerId: string): ApprovalRow[] {
