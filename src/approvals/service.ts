@@ -160,7 +160,7 @@ export class ApprovalService {
       this.o.store.setDiscordMessage(row, at.channelId, at.messageId, this.iso());
       this.o.store.markRendered(row, row.renderVersion);
       const current = this.o.store.get(row);
-      if (current && current.renderVersion > row.renderVersion) await this.redraw(current);
+      if (current && current.needsRedraw) await this.redraw(current);
       this.o.logger.info('approval card posted', { actionId: row.actionId, projectId: row.projectId, pr: row.prNumber });
     } catch (err) {
       // Left without a message id: the next reconcile posts it again.
@@ -178,15 +178,18 @@ export class ApprovalService {
     let row = this.o.store.get(input) ?? input;
     for (let attempt = 0; attempt < 5; attempt++) {
       if (!row.discordChannelId || !row.discordMessageId) return;
+      const token = this.o.store.beginEdit(row, this.instanceId, this.iso());
       try {
         await this.o.presenter.update(buildCardView(row, this.o.cezarPublicUrl), row, { channelId: row.discordChannelId, messageId: row.discordMessageId });
       } catch (err) {
+        // The edit may or may not have landed: the card is now in an unknown state and stays dirty.
+        this.o.store.finishEdit(row, token, row.renderVersion, false);
         this.o.logger.error('updating approval card failed; will retry', { err, actionId: row.actionId });
         return;
       }
-      this.o.store.markRendered(row, row.renderVersion);
+      this.o.store.finishEdit(row, token, row.renderVersion, true);
       const current = this.o.store.get(row);
-      if (!current || current.renderVersion <= row.renderVersion) return;
+      if (!current || !current.needsRedraw) return;
       row = current;
     }
   }
@@ -282,6 +285,8 @@ export class ApprovalService {
         updated++;
       }
     }
+    const editLease = new Date(this.now().getTime() - (this.o.claimLeaseMs ?? 5 * 60_000)).toISOString();
+    this.o.store.sweepAbandonedEdits(this.instanceId, editLease);
     for (const row of this.o.store.listNeedsRedraw(this.o.managerId)) {
       await this.queue.run(row.actionId, () => this.redraw(this.o.store.get(row)!));
       updated++;

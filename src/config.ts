@@ -23,7 +23,9 @@ export function isSafePublicLink(value: string | null | undefined): value is str
   if (typeof value !== 'string') return false;
   try {
     const url = new URL(value);
-    return url.protocol === 'https:' && url.username === '' && url.password === '' && url.search === '' && url.hash === '' && redact(value) === value;
+    // No percent escapes at all: an encoded secret would pass a raw-text mask and be recoverable by decoding.
+    if (value.includes('%') || url.href.includes('%')) return false;
+    return url.protocol === 'https:' && url.username === '' && url.password === '' && url.search === '' && url.hash === '' && redact(value) === value && redact(url.href) === url.href;
   } catch {
     return false;
   }

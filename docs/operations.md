@@ -28,7 +28,7 @@ Each line is JSON: `time`, `level`, `msg`, `service`, `component`, plus fields. 
 | --- | --- |
 | Discord disconnect | discord.js resumes the gateway session. Card edits that fail are retried on the next state change / reconcile. |
 | Cezar restart | SSE drops → reconnect with backoff → reconcile reads pending + history and redraws every card that changed. |
-| Bot restart / reboot | SQLite keeps the Discord message ids, so no duplicate posts. A claim left by a crashed process is released only if it never reached the send reservation and its 5-minute lease expired; a claim whose decision may have been sent is closed as "outcome unknown" and never reopened. Failed Discord edits are flagged in SQLite and retried by every reconcile. |
+| Bot restart / reboot | SQLite keeps the Discord message ids, so no duplicate posts. A claim left by a crashed process is released only if it never reached the send reservation and its 5-minute lease expired; a claim whose decision may have been sent is closed as "outcome unknown" and never reopened. Every Discord edit is recorded in SQLite before it is sent; a failed or unanswered edit, an edit overlapping another, or an edit left by a crashed process (after the 5-minute lease) leaves the card dirty, and reconcile redraws it from the stored state. |
 | Card decided on the web | SSE `manager-message` or reconcile closes the Discord buttons and shows the result. |
 | Duplicate SSE frames | Ignored: statuses only move forward; a claim is a single atomic SQLite update. |
 | Decision answer lost (timeout, reset, 5xx) | Card closed, status `unknown`, no retry. Reconcile later shows `done`/`failed`/`rejected`, or "대기 중 (Discord 결정 불가)" if Cezar never applied it — decide on the web in that case. |

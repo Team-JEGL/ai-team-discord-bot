@@ -92,6 +92,14 @@ CREATE TABLE IF NOT EXISTS approval_audit (
   detail TEXT
 );
 CREATE INDEX IF NOT EXISTS approval_audit_key ON approval_audit(manager_id, action_id);
+CREATE TABLE IF NOT EXISTS render_edits (
+  token TEXT PRIMARY KEY,
+  manager_id TEXT NOT NULL,
+  action_id TEXT NOT NULL,
+  owner TEXT NOT NULL,
+  started_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS render_edits_key ON render_edits(manager_id, action_id);
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -334,6 +342,50 @@ export class BotStore {
    */
   markRendered(key: ApprovalKey, version: number): void {
     this.db.prepare('UPDATE approvals SET rendered_version = ? WHERE manager_id = ? AND action_id = ?').run(version, key.managerId, key.actionId);
+  }
+
+  /**
+   * Persist that a Discord write is about to be attempted. The token survives a
+   * crash, so an edit that may have landed without being accounted for is found
+   * by `sweepAbandonedEdits` and the card is redrawn.
+   */
+  beginEdit(key: ApprovalKey, owner: string, now: string): string {
+    const token = randomUUID();
+    this.db.prepare('INSERT INTO render_edits (token, manager_id, action_id, owner, started_at) VALUES (?, ?, ?, ?, ?)').run(token, key.managerId, key.actionId, owner, now);
+    return token;
+  }
+
+  /**
+   * Close an edit. A failed or unanswered write leaves Discord in an unknown
+   * state (rendered = -1). A successful write is accounted as `version` only if
+   * no other write to the same card is still in flight — otherwise their landing
+   * order is unknown and the card stays dirty.
+   */
+  finishEdit(key: ApprovalKey, token: string, version: number, ok: boolean): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM render_edits WHERE token = ?').run(token);
+      const others = Number(
+        (this.db.prepare('SELECT COUNT(*) AS n FROM render_edits WHERE manager_id = ? AND action_id = ?').get(key.managerId, key.actionId) as SqlRow).n,
+      );
+      this.markRendered(key, ok && others === 0 ? version : -1);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /** Edits left by a crashed (or another, stalled) process past the lease: forget them and mark the card unknown. */
+  sweepAbandonedEdits(currentOwner: string, olderThan: string): number {
+    const rows = this.db
+      .prepare('SELECT token, manager_id, action_id FROM render_edits WHERE owner != ? AND started_at < ?')
+      .all(currentOwner, olderThan) as SqlRow[];
+    for (const r of rows) {
+      this.db.prepare('DELETE FROM render_edits WHERE token = ?').run(String(r.token));
+      this.markRendered({ managerId: String(r.manager_id), actionId: String(r.action_id) }, -1);
+    }
+    return rows.length;
   }
 
   listNeedsRedraw(managerId: string): ApprovalRow[] {

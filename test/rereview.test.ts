@@ -202,3 +202,69 @@ describe('third review round', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe('fourth review round', () => {
+  it('an edit that landed but whose answer was lost leaves the card dirty; reconcile repairs it', async () => {
+    const cezar = new FakeCezar();
+    const ch = new SharedChannel();
+    const store = new BotStore(':memory:');
+    const c = cezar.add(card());
+    await svc(store, cezar, new GatedPresenter(ch)).reconcile();
+    // A newer rejection is drawn successfully…
+    await svc(store, cezar, new GatedPresenter(ch)).onManagerMessage(MANAGER_ID, { ...c, status: 'rejected', result: 'Rejected' });
+    c.status = 'rejected';
+    // …then a stale "pending" edit lands on Discord but its answer is lost.
+    const key = { managerId: MANAGER_ID, actionId: c.id };
+    const token = store.beginEdit(key, 'stale-writer', NOW.toISOString());
+    ch.shown.set(c.id, { ...ch.shown.get(c.id)!, statusLabel: '승인 대기', buttonsEnabled: true });
+    store.finishEdit(key, token, 0, false);
+    expect(store.get(key)!.needsRedraw).toBe(true);
+    await svc(store, cezar, new GatedPresenter(ch)).reconcile();
+    expect(ch.shown.get(c.id)!.statusLabel).toBe('거절됨');
+    expect(ch.shown.get(c.id)!.buttonsEnabled).toBe(false);
+  });
+
+  it('a writer that crashed mid-edit is detected after the lease and the card redrawn', async () => {
+    const cezar = new FakeCezar();
+    const ch = new SharedChannel();
+    const store = new BotStore(':memory:');
+    const c = cezar.add(card());
+    await svc(store, cezar, new GatedPresenter(ch)).onManagerMessage(MANAGER_ID, c);
+    await svc(store, cezar, new GatedPresenter(ch)).onManagerMessage(MANAGER_ID, { ...c, status: 'rejected', result: 'Rejected' });
+    c.status = 'rejected';
+    const key = { managerId: MANAGER_ID, actionId: c.id };
+    // Crashed process: began an edit, its stale write landed, it never finished.
+    store.beginEdit(key, 'crashed', NOW.toISOString());
+    ch.shown.set(c.id, { ...ch.shown.get(c.id)!, statusLabel: '승인 대기', buttonsEnabled: true });
+    // Within the lease nothing is assumed; after it, the card is redrawn.
+    await svc(store, cezar, new GatedPresenter(ch), new Date(NOW.getTime() + 10 * 60_000)).reconcile();
+    expect(ch.shown.get(c.id)!.statusLabel).toBe('거절됨');
+    expect(store.get(key)!.needsRedraw).toBe(false);
+  });
+
+  it('a successful edit with another edit still in flight does not mark the card clean', () => {
+    const store = new BotStore(':memory:');
+    const c = card();
+    store.upsertCard(MANAGER_ID, c, NOW.toISOString());
+    const key = { managerId: MANAGER_ID, actionId: c.id };
+    const a = store.beginEdit(key, 'p', NOW.toISOString());
+    const b = store.beginEdit(key, 'p', NOW.toISOString());
+    store.finishEdit(key, b, 0, true);
+    expect(store.get(key)!.needsRedraw).toBe(true);
+    store.finishEdit(key, a, 0, true);
+    expect(store.get(key)!.needsRedraw).toBe(false);
+  });
+
+  it('rejects percent-encoded paths in the public link (an encoded secret is recoverable)', () => {
+    const secret = 'Psecretvalue0123456789';
+    registerSecret(secret);
+    const encoded = `https://cezar.example.test/${encodeURIComponent(secret).replace(/[A-Za-z]/g, (ch) => `%${ch.charCodeAt(0).toString(16)}`)}`;
+    const store = new BotStore(':memory:');
+    const c = card();
+    store.upsertCard(MANAGER_ID, c, NOW.toISOString());
+    const view = { ...buildCardView(store.get({ managerId: MANAGER_ID, actionId: c.id })!, undefined), cezarUrl: encoded };
+    const json = JSON.stringify(renderApprovalMessage(view, c.id).embeds[0]!.toJSON());
+    expect(json).not.toContain('cezar.example.test');
+    expect(decodeURIComponent(json)).not.toContain(secret);
+  });
+});
