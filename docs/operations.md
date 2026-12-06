@@ -51,3 +51,9 @@ sqlite3 ~/.local/state/ai-team-discord-bot/bot.db \
 2. The owner approves in Discord. Confirm that the Cezar web card, the GitHub PR (squash-merged) and the Discord card agree.
 3. Repeat with a rejection, with a card decided on the web first, and with a bot restart while a card is pending.
 4. Confirm a non-owner account and another channel are refused.
+
+## Known limitations
+
+- **Discord has no conditional edit.** If Discord applies an edit after the client already timed out, and a later repair edit has succeeded in the meantime, the card can show the older state until the next state change. The bot never derives decisions from the Discord card (it always re-reads Cezar before deciding), so this can only make a card look stale, never cause a wrong decision; the next reconcile after any change redraws it.
+- **History window.** A card decided while the bot was down is found only within the last `BOT_HISTORY_PAGES` × 100 manager messages; older ones are shown as "Cezar에서 원본 카드를 찾을 수 없습니다" and must be checked on the web.
+- **Approval card contract.** Task links, change summaries and CI results are not part of the Cezar 0.20.0 approval card; the bot shows the PR link and the manager's reason, and reads CI/review from merge-state on 상세 보기 and before approval.
