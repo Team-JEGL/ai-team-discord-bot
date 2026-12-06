@@ -1,19 +1,28 @@
 import {
+  ActionRowBuilder,
   ChannelType,
   Client,
   Events,
   GatewayIntentBits,
   MessageFlags,
+  ModalBuilder,
   REST,
   Routes,
+  TextInputBuilder,
+  TextInputStyle,
   type ButtonInteraction,
   type ChatInputCommandInteraction,
   type Interaction,
+  type MessageComponentInteraction,
+  type ModalSubmitInteraction,
 } from 'discord.js';
 import type { ApprovalPresenter, ApprovalService } from '../approvals/service.js';
+import type { ChannelKey } from '../config.js';
+import type { BotReply, Feature, FeatureModule, ModalSpec } from '../features/types.js';
 import type { Logger } from '../log.js';
-import { canDecide, canRunCommand, parseApprovalCustomId, type AccessPolicy, type Actor } from './access.js';
-import { COMMAND_DEFINITIONS, helpText } from './commands.js';
+import type { DiscordSink, OutboundMessage } from '../notify/notifier.js';
+import { canDecide, canRunCommand, canUseComponent, parseApprovalCustomId, type AccessPolicy, type Actor } from './access.js';
+import { allCommandDefinitions, helpText } from './commands.js';
 import { renderApprovalMessage, safeText } from './render.js';
 
 export interface DiscordBotOptions {
@@ -24,6 +33,40 @@ export interface DiscordBotOptions {
   /** Resolved once Cezar is reachable; until then interactions answer "starting". */
   service: () => ApprovalService | undefined;
   status: () => Promise<string>;
+  /** `/approvals` text; undefined until the Cezar manager is resolved. */
+  approvals?: () => Promise<string> | undefined;
+  /** Static module list (commands are registered before Cezar is reachable). */
+  modules?: readonly FeatureModule[];
+  /** Live module instances, available once the Cezar manager is resolved. */
+  feature?: (name: string) => Feature | undefined;
+  /** Channel id per role, for module-pinned components. */
+  channels?: Readonly<Record<ChannelKey, string | undefined>>;
+}
+
+/** Discord refuses a reply with nothing in it; sanitise text and never ping anyone. */
+export function toInteractionReply(reply: BotReply): {
+  content: string;
+  embeds: NonNullable<BotReply['embeds']>;
+  components: NonNullable<BotReply['components']>;
+  allowedMentions: { parse: [] };
+} {
+  const content = reply.content !== undefined ? safeText(reply.content, 1990) : reply.embeds?.length ? '' : '(내용 없음)';
+  return { content, embeds: reply.embeds ?? [], components: reply.components ?? [], allowedMentions: { parse: [] } };
+}
+
+export function buildModal(spec: ModalSpec): ModalBuilder {
+  const modal = new ModalBuilder().setCustomId(spec.customId).setTitle(safeText(spec.title, 45));
+  for (const input of spec.inputs.slice(0, 5)) {
+    const field = new TextInputBuilder()
+      .setCustomId(input.id)
+      .setLabel(safeText(input.label, 45))
+      .setStyle(input.style === 'paragraph' ? TextInputStyle.Paragraph : TextInputStyle.Short)
+      .setRequired(input.required)
+      .setMaxLength(Math.min(4000, Math.max(1, input.maxLength)));
+    if (input.placeholder) field.setPlaceholder(safeText(input.placeholder, 100));
+    modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(field));
+  }
+  return modal;
 }
 
 /** Gateway-only client: Guilds intent, no message content, no privileged intents. */
@@ -57,8 +100,9 @@ export class DiscordBot {
   private async registerCommands(): Promise<void> {
     try {
       const rest = new REST({ version: '10' }).setToken(this.o.token);
-      await rest.put(Routes.applicationGuildCommands(this.o.applicationId, this.o.policy.guildId), { body: COMMAND_DEFINITIONS });
-      this.o.logger.info('guild slash commands registered', { count: COMMAND_DEFINITIONS.length });
+      const body = allCommandDefinitions(this.o.modules ?? []);
+      await rest.put(Routes.applicationGuildCommands(this.o.applicationId, this.o.policy.guildId), { body });
+      this.o.logger.info('guild slash commands registered', { count: body.length });
     } catch (err) {
       this.o.logger.error('registering slash commands failed', { err });
     }
@@ -87,14 +131,52 @@ export class DiscordBot {
     };
   }
 
-  private actorOf(i: Interaction): Actor {
+  /** Bot-initiated posts into any configured AI Team channel of the configured guild. */
+  sink(): DiscordSink {
+    const fetchChannel = async (channelId: string) => {
+      if (!this.o.policy.commandChannelIds.has(channelId)) throw new Error('refusing to write outside the configured AI Team channels');
+      const ch = await this.client.channels.fetch(channelId);
+      if (!ch || ch.type !== ChannelType.GuildText || ch.guildId !== this.o.policy.guildId) throw new Error('channel is not a text channel in the configured guild');
+      return ch;
+    };
+    const payload = (m: OutboundMessage) => ({
+      ...(m.content !== undefined ? { content: m.content } : {}),
+      embeds: m.embeds ?? [],
+      components: m.components ?? [],
+      allowedMentions: { parse: [] as never[] },
+    });
+    return {
+      send: async (channelId, message, nonce) => {
+        const ch = await fetchChannel(channelId);
+        return (await ch.send({ ...payload(message), ...(nonce === undefined ? {} : { nonce, enforceNonce: true }) })).id;
+      },
+      edit: async (channelId, messageId, message) => {
+        const ch = await fetchChannel(channelId);
+        const msg = await ch.messages.fetch(messageId);
+        await msg.edit(payload(message));
+      },
+    };
+  }
+
+  private moduleFor(customId: string): FeatureModule | undefined {
+    return (this.o.modules ?? []).find((m) => m.componentPrefixes.some((p) => customId.startsWith(p)));
+  }
+
+  private requiredChannel(m: FeatureModule): string | undefined | null {
+    if (!m.componentChannel) return undefined;
+    return this.o.channels?.[m.componentChannel] ?? null;
+  }
+
+  private actorOf(i: Interaction | MessageComponentInteraction): Actor {
     return { userId: i.user.id, isBot: i.user.bot, guildId: i.guildId, channelId: i.channelId };
   }
 
   private async onInteraction(i: Interaction): Promise<void> {
     try {
       if (i.isChatInputCommand()) await this.onCommand(i);
-      else if (i.isButton()) await this.onButton(i);
+      else if (i.isButton() && parseApprovalCustomId(i.customId)) await this.onButton(i);
+      else if (i.isMessageComponent()) await this.onComponent(i);
+      else if (i.isModalSubmit()) await this.onModal(i);
     } catch (err) {
       this.o.logger.error('interaction failed', { err });
       if (i.isRepliable()) {
@@ -114,16 +196,114 @@ export class DiscordBot {
     this.o.logger.info('command', { command: i.commandName, user: i.user.id });
     switch (i.commandName) {
       case 'help':
-        await i.reply({ content: helpText(), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+        await i.reply({ content: safeText(helpText(this.o.modules ?? []), 1990), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
         return;
       case 'status': {
         await i.deferReply({ flags: MessageFlags.Ephemeral });
         await i.editReply({ content: safeText(await this.o.status(), 1900), allowedMentions: { parse: [] } });
         return;
       }
-      default:
-        await i.reply({ content: '지원하지 않는 명령입니다.', flags: MessageFlags.Ephemeral });
+      case 'approvals': {
+        const text = this.o.approvals?.();
+        if (!text) {
+          await i.reply({ content: 'Bot이 아직 Cezar와 연결 중입니다. 잠시 후 다시 시도하십시오.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+        await i.deferReply({ flags: MessageFlags.Ephemeral });
+        await i.editReply({ content: safeText(await text, 1990), allowedMentions: { parse: [] } });
+        return;
+      }
+      default: {
+        const m = (this.o.modules ?? []).find((x) => x.commands.some((c) => c.name === i.commandName));
+        if (!m) {
+          await i.reply({ content: '지원하지 않는 명령입니다.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+        const feature = this.o.feature?.(m.name);
+        if (!feature?.onCommand) {
+          await i.reply({ content: 'Bot이 아직 Cezar와 연결 중입니다. 잠시 후 다시 시도하십시오.', flags: MessageFlags.Ephemeral });
+          return;
+        }
+        await i.deferReply({ flags: MessageFlags.Ephemeral });
+        let sub: string | null = null;
+        try {
+          sub = i.options.getSubcommand(false);
+        } catch {
+          sub = null;
+        }
+        const reply = await feature.onCommand({
+          name: i.commandName,
+          subcommand: sub,
+          userId: i.user.id,
+          channelId: i.channelId,
+          string: (n) => i.options.getString(n),
+          integer: (n) => i.options.getInteger(n),
+          boolean: (n) => i.options.getBoolean(n),
+        });
+        await this.answer(i, reply);
+      }
     }
+  }
+
+  /** Deferred replies are ephemeral; a reply asking for `ephemeral: false` is posted as a follow-up in the channel. */
+  private async answer(i: ChatInputCommandInteraction | MessageComponentInteraction | ModalSubmitInteraction, reply: BotReply): Promise<void> {
+    const body = toInteractionReply(reply);
+    if (reply.ephemeral === false) {
+      await i.editReply({ content: '완료되었습니다.', allowedMentions: { parse: [] } });
+      await i.followUp(body);
+      return;
+    }
+    await i.editReply(body);
+  }
+
+  private async onComponent(i: MessageComponentInteraction): Promise<void> {
+    const m = this.moduleFor(i.customId);
+    if (!m) return;
+    const access = canUseComponent(this.actorOf(i), this.o.policy, i.message.channelId, this.requiredChannel(m));
+    if (!access.ok) {
+      this.o.logger.warn('component refused', { module: m.name, user: i.user.id, reason: access.reason });
+      await i.reply({ content: access.reason, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const feature = this.o.feature?.(m.name);
+    if (!feature?.onComponent) {
+      await i.reply({ content: 'Bot이 아직 Cezar와 연결 중입니다. 잠시 후 다시 시도하십시오.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const result = feature.onComponent({
+      customId: i.customId,
+      values: i.isAnySelectMenu() ? [...i.values] : [],
+      userId: i.user.id,
+      channelId: i.channelId,
+      messageId: i.message.id,
+      messageChannelId: i.message.channelId,
+    });
+    if ('modal' in result) {
+      await i.showModal(buildModal(result.modal));
+      return;
+    }
+    await i.deferReply({ flags: MessageFlags.Ephemeral });
+    await this.answer(i, await result.work());
+  }
+
+  private async onModal(i: ModalSubmitInteraction): Promise<void> {
+    const m = this.moduleFor(i.customId);
+    if (!m) return;
+    const access = canUseComponent(this.actorOf(i), this.o.policy, i.message?.channelId ?? null, this.requiredChannel(m));
+    if (!access.ok) {
+      this.o.logger.warn('modal refused', { module: m.name, user: i.user.id, reason: access.reason });
+      await i.reply({ content: access.reason, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const feature = this.o.feature?.(m.name);
+    if (!feature?.onModal) {
+      await i.reply({ content: 'Bot이 아직 Cezar와 연결 중입니다. 잠시 후 다시 시도하십시오.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    await i.deferReply({ flags: MessageFlags.Ephemeral });
+    const fields: Record<string, string> = {};
+    for (const [id, field] of i.fields.fields) if ('value' in field && typeof field.value === 'string') fields[id] = field.value;
+    await this.answer(i, await feature.onModal({ customId: i.customId, fields, userId: i.user.id, channelId: i.channelId }));
   }
 
   private async onButton(i: ButtonInteraction): Promise<void> {

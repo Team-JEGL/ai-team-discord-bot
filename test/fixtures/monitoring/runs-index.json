@@ -1,0 +1,67 @@
+{
+  "perProjectLimit": 200,
+  "truncated": [],
+  "runs": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "projectId": "example-project",
+      "title": "Synthetic failed task",
+      "status": "failed",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "archived": false
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000002",
+      "projectId": "example-project",
+      "title": "Synthetic running task",
+      "status": "running",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "archived": false
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000003",
+      "projectId": "example-project",
+      "title": "Synthetic queued task",
+      "status": "queued",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "archived": false
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000004",
+      "projectId": "example-project",
+      "title": "Synthetic done task",
+      "status": "done",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "archived": false,
+      "diffStat": {
+        "adds": 12,
+        "dels": 3,
+        "files": 2
+      },
+      "prRefs": [
+        {
+          "number": 7,
+          "url": "https://github.com/example/example-project/pull/7",
+          "origin": "created",
+          "at": "2026-01-01T00:00:00.000Z"
+        }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000005",
+      "projectId": "example-project",
+      "title": "Synthetic cancelled task",
+      "status": "cancelled",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "archived": false
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000006",
+      "projectId": "example-project",
+      "title": "Synthetic waiting task",
+      "status": "waiting",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "archived": false
+    }
+  ]
+}

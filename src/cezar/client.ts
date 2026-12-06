@@ -58,6 +58,16 @@ export interface CezarApi {
   mergeState(projectId: string, prNumber: number, refresh: boolean): Promise<MergeStateResult>;
 }
 
+/**
+ * Generic loopback access for feature modules: each module declares its own zod
+ * schema for the official 0.20.0 route it reads, in its own contract file.
+ * `route` is relative to `/api/v1` and must start with `/`.
+ */
+export interface CezarHttp {
+  get<T>(route: string, schema: z.ZodType<T>, opts?: { timeoutMs?: number }): Promise<T>;
+  post<T>(route: string, schema: z.ZodType<T>, body: unknown, opts?: { timeoutMs?: number }): Promise<T>;
+}
+
 export interface HttpCezarClientOptions {
   baseUrl: string;
   timeoutMs: number;
@@ -69,7 +79,7 @@ export interface HttpCezarClientOptions {
  * Loopback HTTP client for the Cezar 0.20.0 API. Node's fetch sends no `Origin`
  * header, which the Cezar same-origin write guard accepts for local callers.
  */
-export class HttpCezarClient implements CezarApi {
+export class HttpCezarClient implements CezarApi, CezarHttp {
   private readonly fetchImpl: typeof fetch;
 
   constructor(private readonly opts: HttpCezarClientOptions) {
@@ -109,6 +119,16 @@ export class HttpCezarClient implements CezarApi {
     const parsed = schema.safeParse(json);
     if (!parsed.success) throw new CezarContractError(`${method} ${route}`, parsed.error.issues.map((i) => i.path.join('.') + ' ' + i.message).join('; '));
     return parsed.data;
+  }
+
+  get<T>(route: string, schema: z.ZodType<T>, opts: { timeoutMs?: number } = {}): Promise<T> {
+    if (!route.startsWith('/')) throw new Error('route must start with /');
+    return this.request('GET', route, schema, undefined, opts.timeoutMs);
+  }
+
+  post<T>(route: string, schema: z.ZodType<T>, body: unknown, opts: { timeoutMs?: number } = {}): Promise<T> {
+    if (!route.startsWith('/')) throw new Error('route must start with /');
+    return this.request('POST', route, schema, body ?? {}, opts.timeoutMs);
   }
 
   health(): Promise<Health> {

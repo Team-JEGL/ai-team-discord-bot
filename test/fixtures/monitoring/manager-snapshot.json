@@ -1,0 +1,24 @@
+{
+  "projects": [
+    {
+      "projectId": "example-project",
+      "name": "Example project"
+    }
+  ],
+  "attention": [
+    {
+      "key": "example-check-failure",
+      "kind": "pr-checks-failing",
+      "projectId": "example-project",
+      "title": "Example check failed",
+      "number": 7,
+      "url": "https://github.com/example/example-project/pull/7"
+    },
+    {
+      "key": "example-task",
+      "kind": "task-needs-you",
+      "projectId": "example-project",
+      "title": "Sample task needs attention"
+    }
+  ]
+}

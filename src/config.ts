@@ -72,7 +72,47 @@ const envSchema = z.object({
   CEZAR_TIMEOUT_MS: positiveInt(15_000, 1_000, 600_000),
   /** The decision call performs the merge before answering, so it gets a longer budget. */
   CEZAR_DECISION_TIMEOUT_MS: positiveInt(180_000, 5_000, 900_000),
+  /**
+   * Task lifecycle notifications (#tasks / #completed / #errors). Off by default: the existing
+   * Cezar Discord webhook (preset `all`) already sends task events, and both on at once would
+   * double every notification. Turn this on together with narrowing/disabling that webhook.
+   */
+  BOT_TASK_NOTIFICATIONS: z.enum(['on', 'off']).default('off'),
+  /** Mirror the existing manager conversation (web + Discord) into #manager. */
+  BOT_MANAGER_MIRROR: z.enum(['on', 'off']).default('on'),
+  /** Daily report time `HH:MM` in `BOT_DAILY_REPORT_TZ`. */
+  BOT_DAILY_REPORT_TIME: z
+    .string()
+    .trim()
+    .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'must be HH:MM (24h)')
+    .default('22:00'),
+  BOT_DAILY_REPORT_TZ: z
+    .string()
+    .trim()
+    .refine((tz) => {
+      try {
+        new Intl.DateTimeFormat('en-US', { timeZone: tz });
+        return true;
+      } catch {
+        return false;
+      }
+    }, 'must be an IANA time zone')
+    .default('Asia/Seoul'),
+  BOT_SERVER_CHECK_INTERVAL_SECONDS: positiveInt(300, 30, 86_400),
+  BOT_SERVER_CPU_PCT: positiveInt(90, 1, 100),
+  BOT_SERVER_MEM_PCT: positiveInt(90, 1, 100),
+  BOT_SERVER_SWAP_PCT: positiveInt(80, 1, 100),
+  BOT_SERVER_DISK_PCT: positiveInt(90, 1, 100),
+  BOT_SERVER_TEMP_C: positiveInt(85, 30, 120),
+  BOT_USAGE_CHECK_INTERVAL_SECONDS: positiveInt(600, 60, 86_400),
+  /** The same alert (same dedup key) is not re-sent within this window. */
+  BOT_ALERT_COOLDOWN_MINUTES: positiveInt(60, 1, 24 * 60),
+  /** Per-channel ceiling on bot-initiated messages; excess notifications are dropped and logged. */
+  BOT_CHANNEL_MAX_PER_MINUTE: positiveInt(20, 1, 120),
 });
+
+/** The nine AI Team channels. Only `approvals` is mandatory; a missing channel disables its feed. */
+export type ChannelKey = 'manager' | 'approvals' | 'questions' | 'tasks' | 'completed' | 'errors' | 'server' | 'usage' | 'dailyReport';
 
 export interface BotConfig {
   discord: {
@@ -83,6 +123,8 @@ export interface BotConfig {
     approvalsChannelId: string;
     /** Every configured channel; slash commands are accepted only in these. */
     channelIds: ReadonlySet<string>;
+    /** Channel id per role (`undefined` = not configured). */
+    channels: Readonly<Record<ChannelKey, string | undefined>>;
   };
   cezar: {
     apiUrl: string;
@@ -96,7 +138,29 @@ export interface BotConfig {
   reconcileIntervalMs: number;
   approvalMaxAgeMs: number;
   historyPages: number;
+  features: FeatureConfig;
 }
+
+export interface FeatureConfig {
+  taskNotifications: boolean;
+  managerMirror: boolean;
+  dailyReport: { time: string; timeZone: string };
+  server: { intervalMs: number; cpuPct: number; memPct: number; swapPct: number; diskPct: number; tempC: number };
+  usageIntervalMs: number;
+  alertCooldownMs: number;
+  channelMaxPerMinute: number;
+}
+
+/** Defaults for every feature knob — what `loadConfig` yields for an environment that sets none. */
+export const DEFAULT_FEATURE_CONFIG: FeatureConfig = {
+  taskNotifications: false,
+  managerMirror: true,
+  dailyReport: { time: '22:00', timeZone: 'Asia/Seoul' },
+  server: { intervalMs: 300_000, cpuPct: 90, memPct: 90, swapPct: 80, diskPct: 90, tempC: 85 },
+  usageIntervalMs: 600_000,
+  alertCooldownMs: 3_600_000,
+  channelMaxPerMinute: 20,
+};
 
 export class ConfigError extends Error {
   constructor(public readonly issues: string[]) {
@@ -141,6 +205,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
       ownerId: e.DISCORD_OWNER_ID,
       approvalsChannelId: e.DISCORD_APPROVALS_CHANNEL_ID,
       channelIds,
+      channels: {
+        manager: e.DISCORD_MANAGER_CHANNEL_ID,
+        approvals: e.DISCORD_APPROVALS_CHANNEL_ID,
+        questions: e.DISCORD_QUESTIONS_CHANNEL_ID,
+        tasks: e.DISCORD_TASKS_CHANNEL_ID,
+        completed: e.DISCORD_COMPLETED_CHANNEL_ID,
+        errors: e.DISCORD_ERRORS_CHANNEL_ID,
+        server: e.DISCORD_SERVER_CHANNEL_ID,
+        usage: e.DISCORD_USAGE_CHANNEL_ID,
+        dailyReport: e.DISCORD_DAILY_REPORT_CHANNEL_ID,
+      },
     },
     cezar: {
       apiUrl: e.CEZAR_API_URL.replace(/\/+$/, ''),
@@ -154,5 +229,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
     reconcileIntervalMs: e.BOT_RECONCILE_INTERVAL_SECONDS * 1000,
     approvalMaxAgeMs: e.BOT_APPROVAL_MAX_AGE_HOURS * 3_600_000,
     historyPages: e.BOT_HISTORY_PAGES,
+    features: {
+      taskNotifications: e.BOT_TASK_NOTIFICATIONS === 'on',
+      managerMirror: e.BOT_MANAGER_MIRROR === 'on',
+      dailyReport: { time: e.BOT_DAILY_REPORT_TIME, timeZone: e.BOT_DAILY_REPORT_TZ },
+      server: {
+        intervalMs: e.BOT_SERVER_CHECK_INTERVAL_SECONDS * 1000,
+        cpuPct: e.BOT_SERVER_CPU_PCT,
+        memPct: e.BOT_SERVER_MEM_PCT,
+        swapPct: e.BOT_SERVER_SWAP_PCT,
+        diskPct: e.BOT_SERVER_DISK_PCT,
+        tempC: e.BOT_SERVER_TEMP_C,
+      },
+      usageIntervalMs: e.BOT_USAGE_CHECK_INTERVAL_SECONDS * 1000,
+      alertCooldownMs: e.BOT_ALERT_COOLDOWN_MINUTES * 60_000,
+      channelMaxPerMinute: e.BOT_CHANNEL_MAX_PER_MINUTE,
+    },
   };
 }

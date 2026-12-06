@@ -29,6 +29,13 @@ export interface ApprovalRuntimeOptions {
   managerId: string;
   fetchImpl?: typeof fetch;
   streamBackoffMs?: { min: number; max: number };
+  /** Feature modules that also consume the workspace stream (one shared SSE connection). */
+  listeners?: () => readonly StreamListener[];
+}
+
+export interface StreamListener {
+  onEvent?(ev: SseEvent): void;
+  onConnected?(): void;
 }
 
 /**
@@ -59,7 +66,16 @@ export class ApprovalRuntime {
       url: `${o.config.cezar.apiUrl}/api/v1/workspace/events?slim=1`,
       logger: o.logger.child({ component: 'cezar-events' }),
       onEvent: (ev) => this.onEvent(ev),
-      onConnected: () => this.requestReconcile('stream-connected'),
+      onConnected: () => {
+        void this.requestReconcile('stream-connected');
+        for (const l of this.listeners()) {
+          try {
+            l.onConnected?.();
+          } catch (err) {
+            o.logger.error('stream listener failed on connect', { err });
+          }
+        }
+      },
       onDisconnected: (reason) => o.logger.warn('cezar event stream lost', { reason }),
       ...(o.fetchImpl ? { fetchImpl: o.fetchImpl } : {}),
       ...(o.streamBackoffMs ? { minBackoffMs: o.streamBackoffMs.min, maxBackoffMs: o.streamBackoffMs.max } : {}),
@@ -101,7 +117,18 @@ export class ApprovalRuntime {
     return this.reconciling;
   }
 
+  private listeners(): readonly StreamListener[] {
+    return this.o.listeners?.() ?? [];
+  }
+
   private onEvent(ev: SseEvent): void {
+    for (const l of this.listeners()) {
+      try {
+        l.onEvent?.(ev);
+      } catch (err) {
+        this.o.logger.error('stream listener failed', { err, event: ev.event });
+      }
+    }
     if (ev.event === 'manager-message') {
       const parsed = managerMessageEventSchema.safeParse(safeJson(ev.data));
       if (!parsed.success) return;

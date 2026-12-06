@@ -1,0 +1,10 @@
+{
+  "managers": [
+    {
+      "id": "00000000-0000-4000-8000-00000000a001", "name": "Engineering Manager", "instructions": "", "avatar": 1, "projects": "all",
+      "cronMinutes": 15, "jobs": [], "createdAt": "2026-11-01T00:00:00.000Z", "updatedAt": "2026-12-06T00:00:00.000Z",
+      "status": "working", "connectedProjectIds": ["example-project"], "lastActivityAt": "2026-12-06T11:58:00.000Z",
+      "unread": 0, "important": 1, "headline": "배포 준비", "pendingActions": 1, "pendingQuestions": 1, "costUsd": 3.2
+    }
+  ]
+}

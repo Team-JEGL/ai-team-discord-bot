@@ -1,0 +1,26 @@
+{
+  "messages": [
+    { "id": "u-201", "seq": 201, "at": "2026-12-06T10:00:00.000Z", "kind": "user", "text": "상태 알려줘" },
+    { "id": "a-202", "seq": 202, "at": "2026-12-06T10:00:10.000Z", "kind": "assistant", "text": "[[task:example-project/41cb25ef-cf9f-4070-bc11-fc9535b51c37]] 진행 중이며 [[pr:example-project/12]] 검토 대기입니다.", "turn": "chat", "streaming": false, "headline": "진행 상황", "commands": [{ "id": "c1", "tool": "Bash", "summary": "cez task list" }] },
+    { "id": "w-203", "seq": 203, "at": "2026-12-06T10:01:00.000Z", "kind": "assistant", "text": "[[task:example-project/df934a42-1c17-4136-bdc6-803dc3af84e2]]\n\n**Needs you.**", "turn": "watch", "streaming": false, "important": true, "headline": "Needs you", "commands": [], "taskReport": { "projectId": "example-project", "runId": "df934a42-1c17-4136-bdc6-803dc3af84e2", "state": "needs-you" } },
+    { "id": "w-204", "seq": 204, "at": "2026-12-06T10:02:00.000Z", "kind": "assistant", "text": "routine watch note", "turn": "watch", "streaming": false, "commands": [] },
+    { "id": "act-205", "seq": 205, "at": "2026-12-06T10:03:00.000Z", "kind": "action", "action": { "type": "merge-pr", "projectId": "example-project", "number": 12 }, "status": "pending" },
+    { "id": "n-206", "seq": 206, "at": "2026-12-06T10:03:30.000Z", "kind": "notice", "text": "Manager restarted" },
+    {
+      "id": "98ecb23d-2a49-4f28-b59b-eaa3a12e8cb9", "seq": 207, "at": "2026-12-06T10:04:00.000Z", "kind": "assistant",
+      "text": "원격 주소를 정규화해야 합니다.", "turn": "chat", "streaming": false, "commands": [],
+      "ask": { "questions": [{ "header": "원격 설정", "question": "origin을 SSH 주소로 바꿀까요?", "multiSelect": false, "options": [{ "label": "적용 후 검증 (recommended)", "description": "로컬 Git 설정만 바꿉니다." }, { "label": "보류" }] }] },
+      "askAnswer": "원격 설정: 적용 후 검증 (recommended)"
+    },
+    {
+      "id": "ask-208", "seq": 208, "at": "2026-12-06T10:05:00.000Z", "kind": "assistant",
+      "text": "배포 전에 두 가지를 정해 주십시오.", "turn": "chat", "streaming": false, "commands": [],
+      "ask": { "questions": [
+        { "header": "배포", "question": "언제 배포할까요?", "options": [{ "label": "지금" }, { "label": "내일" }] },
+        { "header": "채널", "question": "알림 채널은?", "multiSelect": true, "options": [{ "label": "#tasks" }, { "label": "#errors" }, { "label": "#completed" }] }
+      ] }
+    },
+    { "id": "s-209", "seq": 209, "at": "2026-12-06T10:06:00.000Z", "kind": "assistant", "text": "작성 중…", "turn": "chat", "streaming": true, "commands": [] }
+  ],
+  "hasMore": false
+}

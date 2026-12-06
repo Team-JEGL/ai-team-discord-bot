@@ -9,17 +9,22 @@ export interface SseEvent {
 /** Incremental `text/event-stream` parser (WHATWG rules for event/data/id fields). */
 export class SseParser {
   private buffer = '';
+  private skipLeadingLf = false;
   private eventName = '';
   private dataLines: string[] = [];
   private lastId: string | undefined;
 
   push(chunk: string): SseEvent[] {
-    this.buffer += chunk;
+    if (chunk.length === 0) return [];
+    this.buffer += this.skipLeadingLf && chunk.startsWith('\n') ? chunk.slice(1) : chunk;
+    this.skipLeadingLf = false;
     const out: SseEvent[] = [];
     let idx: number;
     while ((idx = this.buffer.search(/\r\n|\r|\n/)) !== -1) {
       const line = this.buffer.slice(0, idx);
       const sepLen = this.buffer.startsWith('\r\n', idx) ? 2 : 1;
+      // CR already ends the line. A following LF, even in the next chunk, belongs to it.
+      this.skipLeadingLf = this.buffer[idx] === '\r' && idx === this.buffer.length - 1;
       this.buffer = this.buffer.slice(idx + sepLen);
       if (line === '') {
         if (this.dataLines.length > 0) {

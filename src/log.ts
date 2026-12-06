@@ -37,9 +37,17 @@ export interface Logger {
   child(fields: Record<string, unknown>): Logger;
 }
 
-function serializeError(err: unknown): unknown {
-  if (err instanceof Error) return { name: err.name, message: err.message };
-  return err;
+export function redactField(_key: string, value: unknown): unknown {
+  if (typeof value === 'string') return redact(value);
+  if (value instanceof String) return redact(String.prototype.valueOf.call(value));
+  if (value instanceof Error) return { name: value.name, message: value.message };
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+
+  const keys = Object.keys(value);
+  const cleanKeys = keys.map(redact);
+  if (keys.every((key, i) => key === cleanKeys[i])) return value;
+  const fields = value as Record<string, unknown>;
+  return Object.fromEntries(keys.map((key, i) => [cleanKeys[i]!, fields[key]]));
 }
 
 export function createLogger(
@@ -50,8 +58,7 @@ export function createLogger(
   const emit = (lvl: LogLevel, msg: string, fields?: Record<string, unknown>) => {
     if (ORDER[lvl] < ORDER[level]) return;
     const record: Record<string, unknown> = { time: new Date().toISOString(), level: lvl, msg, ...base };
-    if (fields) for (const [k, v] of Object.entries(fields)) record[k] = k === 'err' || v instanceof Error ? serializeError(v) : v;
-    write(redact(JSON.stringify(record)));
+    write(JSON.stringify({ ...record, ...fields }, redactField));
   };
   return {
     debug: (m, f) => emit('debug', m, f),

@@ -70,6 +70,19 @@ describe('secret masking', () => {
     expect(redact('Bot ' + 'y'.repeat(30))).toBe('Bot [REDACTED]');
   });
 
+  it('masks escaped secrets in messages, nested values, keys and errors before JSON encoding', () => {
+    const secret = 'synthetic' + String.fromCharCode(34, 92, 10) + 'secret';
+    registerSecret(secret);
+    const lines: string[] = [];
+    const log = createLogger('info', {}, (line) => lines.push(line)).child({ nested: [{ [secret]: secret }] });
+    log.error(`failure: ${secret}`, { detail: { err: new Error(secret), values: [secret] } });
+    expect(JSON.parse(lines[0]!)).toMatchObject({
+      msg: 'failure: [REDACTED]',
+      nested: [{ '[REDACTED]': '[REDACTED]' }],
+      detail: { err: { name: 'Error', message: '[REDACTED]' }, values: ['[REDACTED]'] },
+    });
+  });
+
   it('serialises errors as name and message only', () => {
     const lines: string[] = [];
     createLogger('info', {}, (l) => lines.push(l)).error('x', { err: new Error('boom') });

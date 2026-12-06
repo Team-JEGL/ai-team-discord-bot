@@ -1,0 +1,9 @@
+{
+  "runs": [
+    { "projectId": "user-service", "id": "7bd925ba-2140-42d1-a68a-317e9e7df1de", "title": "E1-01 타인 프로필 조회와 공개 설정", "status": "waiting", "createdAt": "2026-12-06T09:00:00.000Z", "workflow": "planned", "archived": false },
+    { "projectId": "user-service", "id": "f81a5828-52c9-4535-8f6c-6191ff10771f", "title": "Review E1-01", "status": "done", "createdAt": "2026-12-06T08:00:00.000Z", "workflow": "review", "archived": false }
+  ],
+  "truncated": false,
+  "perProjectLimit": 200,
+  "referenceStatuses": {}
+}
