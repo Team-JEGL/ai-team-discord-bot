@@ -42,6 +42,21 @@ export function canDecide(actor: Actor, policy: AccessPolicy, messageChannelId: 
   return { ok: true };
 }
 
+/**
+ * Buttons, selects and modal submits of feature modules: owner, guild, not a bot,
+ * pressed in a registered channel on a message of that same channel, and — when the
+ * module pins one — only in its own channel. Re-evaluated on every interaction.
+ */
+export function canUseComponent(actor: Actor, policy: AccessPolicy, messageChannelId: string | null, requiredChannelId: string | undefined | null): AccessResult {
+  const b = base(actor, policy);
+  if (!b.ok) return b;
+  if (!actor.channelId || !policy.commandChannelIds.has(actor.channelId)) return { ok: false, reason: '등록된 AI Team 채널에서만 사용할 수 있습니다.' };
+  if (messageChannelId !== null && messageChannelId !== actor.channelId) return { ok: false, reason: '이 채널의 메시지에서만 사용할 수 있습니다.' };
+  if (requiredChannelId === null) return { ok: false, reason: '이 기능의 채널이 설정되지 않았습니다.' };
+  if (requiredChannelId !== undefined && actor.channelId !== requiredChannelId) return { ok: false, reason: '이 기능의 전용 채널에서만 사용할 수 있습니다.' };
+  return { ok: true };
+}
+
 /** Button custom ids: `appr:v1:<op>:<actionId>`. The manager id comes from config, never from the button. */
 export type ApprovalOp = 'approve' | 'reject' | 'detail';
 const PREFIX = 'appr:v1:';

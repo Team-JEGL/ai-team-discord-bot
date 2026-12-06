@@ -57,7 +57,7 @@ describe('SQLite store', () => {
 
 describe('slash commands', () => {
   it('registers only working commands', () => {
-    expect(COMMAND_DEFINITIONS.map((c) => c.name)).toEqual(['help', 'status']);
+    expect(COMMAND_DEFINITIONS.map((c) => c.name)).toEqual(['help', 'status', 'approvals']);
     expect(helpText()).toContain('/status');
     expect(helpText()).toContain('준비 중');
   });

@@ -11,7 +11,7 @@ import { SseParser } from '../src/cezar/events.js';
 import type { BotConfig } from '../src/config.js';
 import { BotStore } from '../src/db.js';
 import { silentLogger } from '../src/log.js';
-import { FakeCezar, FakePresenter, MANAGER_ID, card } from './helpers.js';
+import { FakeCezar, FakePresenter, MANAGER_ID, card, testConfig } from './helpers.js';
 
 let server: http.Server;
 let port = 0;
@@ -36,15 +36,8 @@ async function until(cond: () => boolean, ms = 4_000): Promise<void> {
 }
 
 function config(): BotConfig {
-  return {
-    discord: { token: 'x'.repeat(30), applicationId: '1', guildId: '2', ownerId: '3', approvalsChannelId: '4', channelIds: new Set(['4']) },
-    cezar: { apiUrl: `http://127.0.0.1:${port}`, publicUrl: undefined, managerId: undefined, timeoutMs: 1000, decisionTimeoutMs: 1000 },
-    dbPath: ':memory:',
-    logLevel: 'error',
-    reconcileIntervalMs: 60_000,
-    approvalMaxAgeMs: 72 * 3_600_000,
-    historyPages: 3,
-  };
+  const c = testConfig({ apiUrl: `http://127.0.0.1:${port}` });
+  return { ...c, historyPages: 3 };
 }
 
 beforeEach(async () => {
@@ -81,6 +74,20 @@ function runtime(cezar: FakeCezar, presenter = new FakePresenter()) {
 }
 
 describe('SSE parser', () => {
+  it('preserves event, id and data at every split of mixed line endings', () => {
+    const frames = 'event: run\r\nid: 7\r\ndata: first\r\ndata: second\r\n\r\nevent: ping\rdata: {}\r\r';
+    const expected = [
+      { event: 'run', id: '7', data: 'first\nsecond' },
+      { event: 'ping', id: '7', data: '{}' },
+    ];
+    for (let split = 0; split <= frames.length; split++) {
+      const parser = new SseParser();
+      expect([...parser.push(frames.slice(0, split)), ...parser.push(''), ...parser.push(frames.slice(split))]).toEqual(expected);
+    }
+    const parser = new SseParser();
+    expect([...frames].flatMap((ch) => parser.push(ch))).toEqual(expected);
+  });
+
   it('handles split chunks, CRLF, comments and multi-line data', () => {
     const p = new SseParser();
     expect(p.push('event: manager-mes')).toEqual([]);

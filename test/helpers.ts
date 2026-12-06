@@ -1,8 +1,45 @@
 import type { ApprovalPresenter } from '../src/approvals/service.js';
 import type { CardView } from '../src/approvals/view.js';
-import { CezarHttpError, CezarUnreachableError, type CezarApi, type MergeStateResult, type MessagesPage } from '../src/cezar/client.js';
+import { CezarHttpError, CezarUnreachableError, type CezarApi, type CezarHttp, type MergeStateResult, type MessagesPage } from '../src/cezar/client.js';
 import type { ManagerSummary, MergePrCard, MergeState } from '../src/cezar/contract.js';
+import { DEFAULT_FEATURE_CONFIG, type BotConfig, type ChannelKey } from '../src/config.js';
 import type { ApprovalKey } from '../src/db.js';
+
+/** Distinct fake channel ids per role; every one is "configured". */
+export const CHANNELS: Record<ChannelKey, string> = {
+  approvals: '100000000000000010',
+  manager: '100000000000000011',
+  questions: '100000000000000012',
+  tasks: '100000000000000013',
+  completed: '100000000000000014',
+  errors: '100000000000000015',
+  server: '100000000000000016',
+  usage: '100000000000000017',
+  dailyReport: '100000000000000018',
+};
+
+/** A full BotConfig for tests; `apiUrl` and anything else can be overridden. */
+export function testConfig(over: { apiUrl?: string; features?: Partial<BotConfig['features']>; channels?: Partial<Record<ChannelKey, string | undefined>> } = {}): BotConfig {
+  const channels = { ...CHANNELS, ...over.channels };
+  return {
+    discord: {
+      token: 'x'.repeat(30),
+      applicationId: '100000000000000001',
+      guildId: '100000000000000002',
+      ownerId: '100000000000000003',
+      approvalsChannelId: channels.approvals ?? CHANNELS.approvals,
+      channelIds: new Set(Object.values(channels).filter((c): c is string => c !== undefined)),
+      channels,
+    },
+    cezar: { apiUrl: over.apiUrl ?? 'http://127.0.0.1:4321', publicUrl: undefined, managerId: undefined, timeoutMs: 1000, decisionTimeoutMs: 1000 },
+    dbPath: ':memory:',
+    logLevel: 'error',
+    reconcileIntervalMs: 60_000,
+    approvalMaxAgeMs: 72 * 3_600_000,
+    historyPages: 3,
+    features: { ...DEFAULT_FEATURE_CONFIG, ...over.features },
+  };
+}
 
 export const MANAGER_ID = '00000000-0000-4000-8000-00000000a001';
 export const HEAD = 'a'.repeat(40);
@@ -154,5 +191,67 @@ export class FakePresenter implements ApprovalPresenter {
   last(actionId: string): CardView | undefined {
     const all = [...this.posts, ...this.updates].filter((p) => p.key.actionId === actionId);
     return all.at(-1)?.view;
+  }
+}
+
+/** In-memory Discord channels for the Notifier: records every send/edit; can fail on demand. */
+export class FakeSink {
+  sent: Array<{ channelId: string; messageId: string; message: import('../src/notify/notifier.js').OutboundMessage }> = [];
+  edits: Array<{ channelId: string; messageId: string; message: import('../src/notify/notifier.js').OutboundMessage }> = [];
+  failSends = 0;
+  private n = 0;
+
+  async send(channelId: string, message: import('../src/notify/notifier.js').OutboundMessage): Promise<string> {
+    if (this.failSends > 0) {
+      this.failSends -= 1;
+      throw new Error('discord unavailable');
+    }
+    const messageId = `m-${++this.n}`;
+    this.sent.push({ channelId, messageId, message });
+    return messageId;
+  }
+
+  async edit(channelId: string, messageId: string, message: import('../src/notify/notifier.js').OutboundMessage): Promise<void> {
+    this.edits.push({ channelId, messageId, message });
+  }
+
+  in(channelId: string) {
+    return this.sent.filter((s) => s.channelId === channelId);
+  }
+}
+
+type Handler = (body: unknown, route: string) => unknown;
+
+/**
+ * Route-table fake of `CezarHttp`: register `GET /route` or `POST /route` handlers
+ * (exact route incl. query string). A handler may throw `CezarHttpError` /
+ * `CezarUnreachableError`. Responses are validated by the caller's schema, as over HTTP.
+ */
+export class FakeHttp implements CezarHttp {
+  routes = new Map<string, Handler>();
+  calls: Array<{ method: 'GET' | 'POST'; route: string; body?: unknown }> = [];
+  down = false;
+
+  on(method: 'GET' | 'POST', route: string, handler: Handler | unknown): this {
+    this.routes.set(`${method} ${route}`, typeof handler === 'function' ? (handler as Handler) : () => structuredClone(handler));
+    return this;
+  }
+
+  private run<T>(method: 'GET' | 'POST', route: string, schema: import('zod').ZodType<T>, body?: unknown): T {
+    this.calls.push(body === undefined ? { method, route } : { method, route, body });
+    if (this.down) throw new CezarUnreachableError(`${method} ${route}`, new Error('ECONNREFUSED'));
+    const h = this.routes.get(`${method} ${route}`);
+    if (!h) throw new CezarHttpError(404, 'not found', `${method} ${route}`);
+    const parsed = schema.safeParse(h(body, route));
+    if (!parsed.success) throw new Error(`fake response for ${method} ${route} does not match schema: ${parsed.error.message}`);
+    return parsed.data;
+  }
+
+  async get<T>(route: string, schema: import('zod').ZodType<T>): Promise<T> {
+    return this.run('GET', route, schema);
+  }
+
+  async post<T>(route: string, schema: import('zod').ZodType<T>, body: unknown): Promise<T> {
+    return this.run('POST', route, schema, body);
   }
 }

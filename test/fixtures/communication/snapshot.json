@@ -1,0 +1,15 @@
+{
+  "generatedAt": "2026-12-06T12:00:00.000Z",
+  "projects": [
+    {
+      "projectId": "example-project", "name": "Example Project", "available": true,
+      "tasks": [
+        { "runId": "41cb25ef-cf9f-4070-bc11-fc9535b51c37", "title": "E1-08 가입 이벤트", "status": "running", "workflow": "planned", "branch": "cez/41cb25ef", "childCount": 0, "additions": 10, "deletions": 2, "costUsd": 0.5, "lastActivityAt": "2026-12-06T11:59:00.000Z" },
+        { "runId": "aaaaaaaa-0000-4000-8000-000000000001", "title": "old done", "status": "done", "workflow": "planned", "childCount": 0 }
+      ],
+      "prs": [{ "number": 12, "title": "feat: signup events", "author": "dev", "url": "https://github.com/example/example-project/pull/12", "draft": false, "status": "open", "mergeable": true }]
+    },
+    { "projectId": "idle-project", "name": "Idle", "available": true, "tasks": [], "prs": [] }
+  ],
+  "attention": [{ "key": "task-needs-you:x", "kind": "task-needs-you", "projectId": "example-project", "title": "E1-08 needs you", "runId": "41cb25ef-cf9f-4070-bc11-fc9535b51c37" }]
+}

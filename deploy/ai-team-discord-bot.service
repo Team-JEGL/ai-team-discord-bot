@@ -1,24 +1,29 @@
-# Example systemd *user* unit. Not installed by this repository's CI.
-# Install (Phase 6, after review):
+# systemd *user* unit — example release layout.
+#
+# Release layout:  ~/.local/share/ai-team-discord-bot/releases/<git sha>/   (built copy: dist/, node_modules/, package.json)
+#                  ~/.local/share/ai-team-discord-bot/current -> releases/<sha>   (running release)
+# Install / update: see docs/operations.md ("Deploy a release"). Rollback: re-point `current`, restart.
+#
 #   install -m 644 deploy/ai-team-discord-bot.service ~/.config/systemd/user/
 #   systemctl --user daemon-reload && systemctl --user enable --now ai-team-discord-bot
-#   loginctl enable-linger "$USER"   # keep running after SSH logout / start at boot
+#   loginctl enable-linger "$USER"   # start at boot, keep running after SSH logout
 [Unit]
-Description=AI Team Discord Bot (Cezar approvals)
+Description=AI Team Discord Bot (Cezar)
 Documentation=https://github.com/Team-JEGL/ai-team-discord-bot
 After=network-online.target
-Wants=network-online.target
+# Independent of cezar.service on purpose: the bot waits for / reconnects to Cezar by itself,
+# and restarting Cezar must not restart (or be blocked by) the bot.
 
 [Service]
 Type=simple
-WorkingDirectory=%h/AI/tools/ai-team-discord-bot
+WorkingDirectory=%h/.local/share/ai-team-discord-bot/current
 EnvironmentFile=%h/.config/ai-team-discord-bot/credentials.env
 Environment=NODE_ENV=production
-# Use the absolute path of the node binary on the host (e.g. the nvm install).
+# Node.js >= 22.13 must be on the service PATH, or set ExecStart in a local override.
 ExecStart=/usr/bin/env node dist/main.js
 Restart=on-failure
 RestartSec=10
-# 78 = invalid configuration: do not crash-loop, fix the env file instead.
+# 78 = invalid configuration: fix the env file instead of crash-looping.
 RestartPreventExitStatus=78
 NoNewPrivileges=yes
 UMask=0077

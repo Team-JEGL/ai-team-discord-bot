@@ -2,9 +2,12 @@ import { ApprovalRuntime, resolveManagerId } from './app.js';
 import { HttpCezarClient } from './cezar/client.js';
 import { ConfigError, loadConfig } from './config.js';
 import { BotStore } from './db.js';
-import { statusText } from './discord/commands.js';
+import { approvalsText, statusText } from './discord/commands.js';
 import { DiscordBot } from './discord/bot.js';
+import { FEATURE_MODULES, assertDisjoint } from './features/index.js';
+import type { Feature } from './features/types.js';
 import { createLogger, redact, registerSecret } from './log.js';
+import { Notifier } from './notify/notifier.js';
 
 async function main(): Promise<void> {
   let config;
@@ -21,8 +24,10 @@ async function main(): Promise<void> {
   const store = new BotStore(config.dbPath);
   const cezar = new HttpCezarClient({ baseUrl: config.cezar.apiUrl, timeoutMs: config.cezar.timeoutMs, decisionTimeoutMs: config.cezar.decisionTimeoutMs });
 
+  assertDisjoint(FEATURE_MODULES, { commands: ['help', 'status', 'approvals'], prefixes: ['appr:'] });
   let runtime: ApprovalRuntime | undefined;
   let managerId: string | undefined;
+  const features = new Map<string, Feature>();
   const bot: DiscordBot = new DiscordBot({
     token: config.discord.token,
     applicationId: config.discord.applicationId,
@@ -33,7 +38,14 @@ async function main(): Promise<void> {
       approvalsChannelId: config.discord.approvalsChannelId,
     },
     logger: logger.child({ component: 'discord' }),
+    modules: FEATURE_MODULES,
+    feature: (name) => features.get(name),
+    channels: config.discord.channels,
     service: () => runtime?.service,
+    approvals: () =>
+      managerId
+        ? approvalsText({ cezar, store, managerId, guildId: config.discord.guildId, maxAgeMs: config.approvalMaxAgeMs })
+        : undefined,
     status: (): Promise<string> =>
       managerId
         ? statusText({
@@ -53,6 +65,7 @@ async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     logger.info('shutting down', { signal });
+    for (const f of features.values()) await f.stop?.().catch(() => undefined);
     await runtime?.stop().catch(() => undefined);
     await bot.stop().catch(() => undefined);
     store.shutdown();
@@ -77,8 +90,37 @@ async function main(): Promise<void> {
   }
   if (stopping || !managerId) return;
   logger.info('using existing cezar manager', { managerId });
-  runtime = new ApprovalRuntime({ config, cezar, store, presenter: bot.presenter(), logger, managerId });
+  const notifier = new Notifier({ store, sink: bot.sink(), logger: logger.child({ component: 'notifier' }), maxPerMinute: config.features.channelMaxPerMinute });
+  const resolvedManagerId = managerId;
+  for (const m of FEATURE_MODULES) {
+    try {
+      features.set(
+        m.name,
+        m.create({
+          config,
+          cezar,
+          http: cezar,
+          store,
+          notifier,
+          logger: logger.child({ component: m.name }),
+          managerId: resolvedManagerId,
+          now: () => new Date(),
+          runtime: { startedAt, eventStreamConnected: () => runtime?.stream.isConnected ?? false, discordPingMs: () => bot.pingMs() },
+        }),
+      );
+    } catch (err) {
+      logger.error('feature module failed to start; continuing without it', { module: m.name, err });
+    }
+  }
+  runtime = new ApprovalRuntime({ config, cezar, store, presenter: bot.presenter(), logger, managerId, listeners: () => [...features.values()] });
   runtime.start();
+  for (const [name, f] of features) {
+    try {
+      f.start?.();
+    } catch (err) {
+      logger.error('feature module start failed', { module: name, err });
+    }
+  }
 }
 
 main().catch((err: unknown) => {

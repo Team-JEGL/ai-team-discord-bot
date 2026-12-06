@@ -1,0 +1,12 @@
+{
+  "projects": [
+    {
+      "id": "example-project",
+      "name": "Example project",
+      "status": "ok",
+      "repoUrl": "https://github.com/example/example-project",
+      "root": "/home/example/projects/example-project"
+    }
+  ],
+  "projectsDir": "/home/example/projects"
+}

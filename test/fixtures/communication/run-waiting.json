@@ -1,0 +1,10 @@
+{
+  "id": "7bd925ba-2140-42d1-a68a-317e9e7df1de", "title": "E1-01 타인 프로필 조회와 공개 설정", "titleSummary": "E1-01 프로필 공개 설정",
+  "status": "waiting", "workflow": "planned", "runner": "claude", "createdAt": "2026-12-06T09:00:00.000Z", "waitingSince": "2026-12-06T11:00:00.000Z",
+  "branch": "cez/7bd925ba", "steps": [], "tokensUsed": 1000, "activity": "monitoring",
+  "attentionRequest": {
+    "requestId": "req-1",
+    "askedAt": "2026-12-06T11:00:00.000Z",
+    "questions": [{ "question": "프로필 기본 공개 범위를 무엇으로 할까요?", "options": [{ "label": "전체 공개", "description": "누구나 조회" }, { "label": "친구만" }] }]
+  }
+}
