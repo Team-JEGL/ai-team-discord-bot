@@ -135,6 +135,7 @@ export class FakePresenter implements ApprovalPresenter {
   posts: Array<{ key: ApprovalKey; view: CardView; messageId: string }> = [];
   updates: Array<{ key: ApprovalKey; view: CardView; messageId: string }> = [];
   failPosts = false;
+  failUpdates = false;
   private n = 0;
 
   async post(view: CardView, key: ApprovalKey) {
@@ -145,6 +146,7 @@ export class FakePresenter implements ApprovalPresenter {
   }
 
   async update(view: CardView, key: ApprovalKey, at: { channelId: string; messageId: string }) {
+    if (this.failUpdates) throw new Error('discord edit failed');
     this.updates.push({ key: { ...key }, view, messageId: at.messageId });
   }
 

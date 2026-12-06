@@ -183,11 +183,50 @@ describe('decisions', () => {
     expect(ctx.cezar.decideCalls).toHaveLength(0);
   });
 
-  it('refuses non-squash merge methods per team policy', async () => {
-    const c = ctx.cezar.add(card({ action: { method: 'merge' } }));
+  it.each([['merge'], ['rebase'], [undefined]] as const)('closes cards whose method is %s instead of an explicit squash', async (method) => {
+    const c = ctx.cezar.add(card({ action: { method } }));
     await ctx.service.reconcile();
+    expect(ctx.presenter.last(c.id)!.buttonsEnabled).toBe(false);
+    expect((await ctx.service.decide(c.id, 'approve', OWNER)).kind).toBe('refused');
+    expect(ctx.cezar.decideCalls).toHaveLength(0);
+  });
+
+  it('refuses when the repository does not allow squash', async () => {
+    const c = ctx.cezar.add(card());
+    ctx.cezar.setMergeState('ai-team-discord-bot', 7, { available: true, state: mergeState({ methods: ['merge'] }) });
+    await ctx.service.reconcile();
+    expect((await ctx.service.decide(c.id, 'approve', OWNER)).kind).toBe('refused');
+    expect(ctx.cezar.decideCalls).toHaveLength(0);
+  });
+
+  it('closes when Cezar answers merge-state for a different PR number', async () => {
+    const c = ctx.cezar.add(card());
+    await ctx.service.reconcile();
+    ctx.cezar.setMergeState('ai-team-discord-bot', 7, { available: true, state: mergeState({ number: 8 }) });
     expect((await ctx.service.decide(c.id, 'approve', OWNER)).kind).toBe('closed');
     expect(ctx.cezar.decideCalls).toHaveLength(0);
+  });
+
+  it('never sends a decision whose claim was taken over (send fence)', async () => {
+    const c = ctx.cezar.add(card());
+    await ctx.service.reconcile();
+    const key = { managerId: MANAGER_ID, actionId: c.id };
+    const claimId = ctx.store.claim(key, OWNER, 'approve', NOW.toISOString(), 'other')!;
+    expect(ctx.store.reserveSend(key, 'not-the-claim', OWNER, 'approve', NOW.toISOString())).toBe(false);
+    expect(ctx.store.reserveSend(key, claimId, OWNER, 'approve', NOW.toISOString())).toBe(true);
+    expect(ctx.store.reserveSend(key, claimId, OWNER, 'approve', NOW.toISOString())).toBe(false);
+    ctx.store.releaseClaim(key, claimId, NOW.toISOString(), 'x');
+    expect(ctx.store.get(key)!.phase).toBe('claimed'); // a sent claim cannot be released
+  });
+
+  it('masks secrets in manager/Cezar text that reaches Discord', async () => {
+    const leak = 'ghp_' + 'z'.repeat(36);
+    const c = ctx.cezar.add(card({ reason: `token ${leak}` }));
+    ctx.cezar.setMergeState('ai-team-discord-bot', 7, { available: true, state: mergeState({ eligibility: 'blocked', canMerge: false, blockers: [{ code: 'x', message: `auth ${leak}` }] }) });
+    await ctx.service.reconcile();
+    const out = await ctx.service.decide(c.id, 'approve', OWNER);
+    expect(out.message).not.toContain(leak);
+    expect(await ctx.service.detail(c.id)).not.toContain(leak);
   });
 
   it('syncs a card decided on the web before the Discord click', async () => {
@@ -324,7 +363,7 @@ describe('web synchronisation and recovery', () => {
     first.store.shutdown();
 
     const presenter2 = new FakePresenter();
-    const second = make(new BotStore(file), cezar, presenter2);
+    const second = make(new BotStore(file), cezar, presenter2, new Date(NOW.getTime() + 10 * 60_000));
     await second.service.reconcile();
     expect(presenter2.posts).toHaveLength(0);
     expect(second.store.get({ managerId: MANAGER_ID, actionId: a.id })!.cezarStatus).toBe('rejected');
@@ -355,5 +394,47 @@ describe('web synchronisation and recovery', () => {
     expect(text).toContain('CI: 통과 1');
     expect(text).toContain('제안 이후 변경됨');
     expect(text).toContain(HEAD.slice(0, 12));
+  });
+
+  it('does not release a claim another live process holds within its lease', async () => {
+    const { cezar, presenter, service, store } = make();
+    const c = cezar.add(card());
+    await service.reconcile();
+    store.claim({ managerId: MANAGER_ID, actionId: c.id }, OWNER, 'approve', NOW.toISOString(), 'other-process');
+    await service.reconcile();
+    expect(store.get({ managerId: MANAGER_ID, actionId: c.id })!.phase).toBe('claimed');
+    expect(presenter.last(c.id)!.buttonsEnabled).toBe(true); // drawn before the claim; no reopen redraw happened
+  });
+
+  it('never reopens a claim whose decision may have been sent (restart after send reservation)', async () => {
+    const cezar = new FakeCezar();
+    const c = cezar.add(card());
+    const first = make(new BotStore(':memory:'), cezar);
+    await first.service.reconcile();
+    const key = { managerId: MANAGER_ID, actionId: c.id };
+    const claimId = first.store.claim(key, OWNER, 'approve', NOW.toISOString(), 'crashed')!;
+    first.store.reserveSend(key, claimId, OWNER, 'approve', NOW.toISOString());
+    const later = make(first.store, cezar, first.presenter, new Date(NOW.getTime() + 60 * 60_000));
+    await later.service.reconcile();
+    const row = later.store.get(key)!;
+    expect(row.phase).toBe('closed');
+    expect(row.closeReason).toBe('outcome-unknown');
+    expect(first.presenter.last(c.id)!.buttonsEnabled).toBe(false);
+    expect((await later.service.decide(c.id, 'approve', OWNER)).kind).toBe('refused');
+    expect(cezar.decideCalls).toHaveLength(0);
+  });
+
+  it('retries a Discord edit that failed when the web decided', async () => {
+    const { cezar, presenter, service, store } = make();
+    const c = cezar.add(card());
+    await service.reconcile();
+    presenter.failUpdates = true;
+    await service.onManagerMessage(MANAGER_ID, { ...c, status: 'rejected', result: 'Rejected' });
+    expect(store.get({ managerId: MANAGER_ID, actionId: c.id })!.needsRedraw).toBe(true);
+    presenter.failUpdates = false;
+    await service.reconcile();
+    expect(store.get({ managerId: MANAGER_ID, actionId: c.id })!.needsRedraw).toBe(false);
+    expect(presenter.last(c.id)!.buttonsEnabled).toBe(false);
+    expect(presenter.last(c.id)!.statusLabel).toBe('거절됨');
   });
 });

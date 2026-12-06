@@ -4,8 +4,7 @@ import {
   healthSchema,
   managerMessagesResponseSchema,
   managersResponseSchema,
-  mergeStateSchema,
-  mergeStateUnavailableSchema,
+  mergeStateResponseSchema,
   okResponseSchema,
   type Health,
   type ManagerSummary,
@@ -148,8 +147,7 @@ export class HttpCezarClient implements CezarApi {
 
   async mergeState(projectId: string, prNumber: number, refresh: boolean): Promise<MergeStateResult> {
     const route = `/p/${encodeURIComponent(projectId)}/github/prs/${prNumber}/merge-state${refresh ? '?refresh=1' : ''}`;
-    const res = await this.request('GET', route, mergeStateSchema.or(mergeStateUnavailableSchema));
-    if ('available' in res) return { available: false, reason: res.reason };
-    return { available: true, state: res };
+    const res = await this.request('GET', route, mergeStateResponseSchema);
+    return res.available ? { available: true, state: res.mergeState } : { available: false, reason: res.reason };
   }
 }

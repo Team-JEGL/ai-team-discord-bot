@@ -18,7 +18,7 @@ Everything else in the roadmap (manager chat, questions, tasks, server, usage, d
 | Decide | Owner only, in `#approvals` only. The bot (1) takes an atomic SQLite claim on `managerId + actionId` (double clicks, replays, a second process → refused), (2) re-reads the official card (still `pending`, same project / PR / head SHA / method), (3) for approval re-reads PR merge-state with `refresh=1` (open, same head, not draft, no failing or pending checks, no changes requested, no conflict, `eligibility=ready`, `canMerge`, squash), then (4) calls `POST /workspace/managers/:id/actions/:actionId/decision` **once**. |
 | Result | `{ok:true}` is not "merged": the bot reads the final card (`done` / `failed` / `rejected`) and redraws the Discord card with buttons disabled. |
 | Sync | A card decided on the Cezar web closes the Discord buttons (SSE or reconcile). A late duplicate frame never reopens a card (statuses are monotonic). |
-| Never | No GitHub CLI/API writes, no automatic re-approval, no retry after a lost decision answer, no decisions on cards without a head SHA, older than `BOT_APPROVAL_MAX_AGE_HOURS`, or proposed with a non-squash method. |
+| Never | No GitHub CLI/API writes, no automatic re-approval, no retry after a lost decision answer, no decisions on cards without a head SHA, older than `BOT_APPROVAL_MAX_AGE_HOURS`, or proposed without an explicit `squash` method (the decision body has no method, so an unpinned card would merge with whatever default Cezar reads later). |
 
 ## Security
 

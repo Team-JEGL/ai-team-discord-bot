@@ -32,6 +32,8 @@ export interface ApprovalRow {
   discordChannelId: string | null;
   discordMessageId: string | null;
   prUrl: string | null;
+  claimOwner: string | null;
+  needsRedraw: boolean;
   updatedAt: string;
 }
 
@@ -68,6 +70,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   discord_channel_id TEXT,
   discord_message_id TEXT,
   pr_url TEXT,
+  claim_owner TEXT,
+  needs_redraw INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (manager_id, action_id)
@@ -118,6 +122,8 @@ function toRow(r: SqlRow): ApprovalRow {
     discordChannelId: s('discord_channel_id'),
     discordMessageId: s('discord_message_id'),
     prUrl: s('pr_url'),
+    claimOwner: s('claim_owner'),
+    needsRedraw: Number(r.needs_redraw) === 1,
     updatedAt: String(r.updated_at),
   };
 }
@@ -210,14 +216,14 @@ export class BotStore {
    * from `open` to `claimed`; a second click, a second process or a replayed
    * interaction gets `undefined`.
    */
-  claim(key: ApprovalKey, actor: string, decision: 'approve' | 'reject', now: string): string | undefined {
+  claim(key: ApprovalKey, actor: string, decision: 'approve' | 'reject', now: string, owner = 'unknown'): string | undefined {
     const claimId = randomUUID();
     const res = this.db
       .prepare(
-        `UPDATE approvals SET phase = 'claimed', claim_id = ?, claimed_by = ?, claimed_at = ?, decision = ?, updated_at = ?
-         WHERE manager_id = ? AND action_id = ? AND phase = 'open' AND cezar_status = 'pending'`,
+        `UPDATE approvals SET phase = 'claimed', claim_id = ?, claim_owner = ?, claimed_by = ?, claimed_at = ?, decision = ?, updated_at = ?
+         WHERE manager_id = ? AND action_id = ? AND phase = 'open' AND cezar_status = 'pending' AND decided_at IS NULL`,
       )
-      .run(claimId, actor, now, decision, now, key.managerId, key.actionId);
+      .run(claimId, owner, actor, now, decision, now, key.managerId, key.actionId);
     if (Number(res.changes) !== 1) return undefined;
     this.audit(key, actor, 'claim', decision, now);
     return claimId;
@@ -227,29 +233,56 @@ export class BotStore {
   releaseClaim(key: ApprovalKey, claimId: string, now: string, why: string): void {
     const res = this.db
       .prepare(
-        `UPDATE approvals SET phase = 'open', claim_id = NULL, claimed_by = NULL, claimed_at = NULL, decision = NULL, updated_at = ?
-         WHERE manager_id = ? AND action_id = ? AND claim_id = ? AND phase = 'claimed'`,
+        `UPDATE approvals SET phase = 'open', claim_id = NULL, claim_owner = NULL, claimed_by = NULL, claimed_at = NULL, decision = NULL, updated_at = ?
+         WHERE manager_id = ? AND action_id = ? AND claim_id = ? AND phase = 'claimed' AND decided_at IS NULL`,
       )
       .run(now, key.managerId, key.actionId, claimId);
     if (Number(res.changes) === 1) this.audit(key, 'bot', 'release', why, now);
   }
 
-  /** A stale claim found after a restart, when Cezar still shows the card pending. */
-  releaseStaleClaim(key: ApprovalKey, now: string): void {
+  /**
+   * Reopen a claim abandoned by a crashed process. Only claims that never
+   * reached the send reservation (`decided_at IS NULL`), that belong to another
+   * process instance and that are older than the lease are released; a claim
+   * whose decision may have been sent is never reopened.
+   */
+  releaseStaleClaim(key: ApprovalKey, now: string, olderThan: string, currentOwner: string): boolean {
     const res = this.db
       .prepare(
-        `UPDATE approvals SET phase = 'open', claim_id = NULL, claimed_by = NULL, claimed_at = NULL, decision = NULL, updated_at = ?
-         WHERE manager_id = ? AND action_id = ? AND phase = 'claimed'`,
+        `UPDATE approvals SET phase = 'open', claim_id = NULL, claim_owner = NULL, claimed_by = NULL, claimed_at = NULL, decision = NULL, updated_at = ?
+         WHERE manager_id = ? AND action_id = ? AND phase = 'claimed' AND decided_at IS NULL
+           AND claimed_at < ? AND (claim_owner IS NULL OR claim_owner != ?)`,
       )
-      .run(now, key.managerId, key.actionId);
-    if (Number(res.changes) === 1) this.audit(key, 'bot', 'release', 'stale claim; card still pending in Cezar', now);
+      .run(now, key.managerId, key.actionId, olderThan, currentOwner);
+    if (Number(res.changes) !== 1) return false;
+    this.audit(key, 'bot', 'release', 'stale claim (lease expired, nothing sent); card still pending in Cezar', now);
+    return true;
   }
 
-  recordDecisionSent(key: ApprovalKey, actor: string, decision: 'approve' | 'reject', now: string): void {
-    this.db
-      .prepare('UPDATE approvals SET decided_by = ?, decided_at = ?, decision = ?, updated_at = ? WHERE manager_id = ? AND action_id = ?')
-      .run(actor, now, decision, now, key.managerId, key.actionId);
+  /**
+   * Fence before the decision call: succeeds once, and only for the live claim.
+   * After this the row can never return to `open`.
+   */
+  reserveSend(key: ApprovalKey, claimId: string, actor: string, decision: 'approve' | 'reject', now: string): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE approvals SET decided_by = ?, decided_at = ?, decision = ?, updated_at = ?
+         WHERE manager_id = ? AND action_id = ? AND claim_id = ? AND phase = 'claimed' AND decided_at IS NULL`,
+      )
+      .run(actor, now, decision, now, key.managerId, key.actionId, claimId);
+    if (Number(res.changes) !== 1) return false;
     this.audit(key, actor, 'decision-sent', decision, now);
+    return true;
+  }
+
+  setNeedsRedraw(key: ApprovalKey, dirty: boolean): void {
+    this.db.prepare('UPDATE approvals SET needs_redraw = ? WHERE manager_id = ? AND action_id = ?').run(dirty ? 1 : 0, key.managerId, key.actionId);
+  }
+
+  listNeedsRedraw(managerId: string): ApprovalRow[] {
+    return (
+      this.db.prepare('SELECT * FROM approvals WHERE manager_id = ? AND needs_redraw = 1 AND discord_message_id IS NOT NULL ORDER BY seq').all(managerId) as SqlRow[]
+    ).map(toRow);
   }
 
   closeCard(key: ApprovalKey, reason: string, now: string): boolean {

@@ -7,7 +7,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CezarContractError, CezarHttpError, CezarUnreachableError, HttpCezarClient } from '../src/cezar/client.js';
-import { asMergePrCard, mergeStateSchema } from '../src/cezar/contract.js';
+import { asMergePrCard, mergeStateResponseSchema, mergeStateSchema } from '../src/cezar/contract.js';
 import messagesFixture from './fixtures/manager-messages.0.20.0.json' with { type: 'json' };
 import mergeStateFixture from './fixtures/merge-state.0.20.0.json' with { type: 'json' };
 
@@ -62,7 +62,8 @@ const client = () => new HttpCezarClient({ baseUrl: base, timeoutMs: 2_000, deci
 
 describe('Cezar 0.20.0 contract', () => {
   it('fixtures parse with the bot schemas', () => {
-    expect(mergeStateSchema.safeParse(mergeStateFixture).success).toBe(true);
+    expect(mergeStateResponseSchema.safeParse(mergeStateFixture).success).toBe(true);
+    expect(mergeStateSchema.safeParse(mergeStateFixture).success).toBe(false); // the bare object is not the wire shape
     const cards = messagesFixture.messages.map(asMergePrCard).filter(Boolean);
     expect(cards).toHaveLength(2); // the enable-automation card, chat and notice are ignored
   });
@@ -105,7 +106,7 @@ describe('Cezar 0.20.0 contract', () => {
   it('reads merge-state on the project-scoped route, including the unavailable answer', async () => {
     const ms = await client().mergeState('ai-team-discord-bot', 7, true);
     expect(seen.at(-1)!.url).toBe('/api/v1/p/ai-team-discord-bot/github/prs/7/merge-state?refresh=1');
-    expect(ms.available && ms.state.headSha).toBe(mergeStateFixture.headSha);
+    expect(ms.available && ms.state.headSha).toBe(mergeStateFixture.mergeState.headSha);
     expect(await client().mergeState('plain', 1, false)).toEqual({ available: false, reason: 'GitHub merge state is unavailable' });
   });
 

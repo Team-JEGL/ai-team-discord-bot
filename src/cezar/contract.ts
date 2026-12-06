@@ -96,8 +96,11 @@ export const mergeStateSchema = z.object({
 });
 export type MergeState = z.infer<typeof mergeStateSchema>;
 
-/** `GET …/github/prs/:n/merge-state` answers this when the forge is not GitHub-capable. */
-export const mergeStateUnavailableSchema = z.object({ available: z.literal(false), reason: z.string() });
+/** `GET /api/v1/p/:projectId/github/prs/:n/merge-state` — 200 either way (contract/github.d.ts `githubPrMergeStateResponseSchema`). */
+export const mergeStateResponseSchema = z.discriminatedUnion('available', [
+  z.object({ available: z.literal(true), mergeState: mergeStateSchema }),
+  z.object({ available: z.literal(false), reason: z.string() }),
+]);
 
 /** `event: manager-message` on `GET /api/v1/workspace/events`. */
 export const managerMessageEventSchema = z.object({

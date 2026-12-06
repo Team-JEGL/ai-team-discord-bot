@@ -14,7 +14,7 @@ import type { ApprovalPresenter, ApprovalService } from '../approvals/service.js
 import type { Logger } from '../log.js';
 import { canDecide, canRunCommand, parseApprovalCustomId, type AccessPolicy, type Actor } from './access.js';
 import { COMMAND_DEFINITIONS, helpText } from './commands.js';
-import { clip, renderApprovalMessage } from './render.js';
+import { renderApprovalMessage, safeText } from './render.js';
 
 export interface DiscordBotOptions {
   token: string;
@@ -118,7 +118,7 @@ export class DiscordBot {
         return;
       case 'status': {
         await i.deferReply({ flags: MessageFlags.Ephemeral });
-        await i.editReply({ content: clip(await this.o.status(), 1900), allowedMentions: { parse: [] } });
+        await i.editReply({ content: safeText(await this.o.status(), 1900), allowedMentions: { parse: [] } });
         return;
       }
       default:
@@ -142,12 +142,12 @@ export class DiscordBot {
     }
     await i.deferReply({ flags: MessageFlags.Ephemeral });
     if (parsed.op === 'detail') {
-      await i.editReply({ content: clip(await service.detail(parsed.actionId), 1900), allowedMentions: { parse: [] } });
+      await i.editReply({ content: safeText(await service.detail(parsed.actionId), 1900), allowedMentions: { parse: [] } });
       return;
     }
     this.o.logger.info('approval decision requested', { op: parsed.op, actionId: parsed.actionId, user: i.user.id });
     const outcome = await service.decide(parsed.actionId, parsed.op, i.user.id);
     this.o.logger.info('approval decision outcome', { op: parsed.op, actionId: parsed.actionId, kind: outcome.kind });
-    await i.editReply({ content: clip(outcome.message, 1900), allowedMentions: { parse: [] } });
+    await i.editReply({ content: safeText(outcome.message, 1900), allowedMentions: { parse: [] } });
   }
 }

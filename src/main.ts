@@ -4,7 +4,7 @@ import { ConfigError, loadConfig } from './config.js';
 import { BotStore } from './db.js';
 import { statusText } from './discord/commands.js';
 import { DiscordBot } from './discord/bot.js';
-import { createLogger, registerSecret } from './log.js';
+import { createLogger, redact, registerSecret } from './log.js';
 
 async function main(): Promise<void> {
   let config;
@@ -82,6 +82,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err: unknown) => {
-  process.stderr.write(`fatal: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.stderr.write(`fatal: ${redact(err instanceof Error ? err.message : String(err))}\n`);
   process.exit(1);
 });
