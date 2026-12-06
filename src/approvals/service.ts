@@ -38,6 +38,11 @@ export function isGithubUrl(url: string | null | undefined): url is string {
   return typeof url === 'string' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url);
 }
 
+/** Shorten only a real git object id; anything else is not echoed (it could be a secret prefix). */
+export function shortSha(sha: string | null | undefined): string {
+  return typeof sha === 'string' && /^[0-9a-f]{7,64}$/i.test(sha) ? sha.slice(0, 12) : '형식 오류';
+}
+
 const TERMINAL = new Set(['done', 'failed', 'rejected']);
 
 /** Serialises work per approval so SSE, reconcile and button clicks never interleave on one card. */
@@ -152,6 +157,9 @@ export class ApprovalService {
     try {
       const at = await this.o.presenter.post(buildCardView(row, this.o.cezarPublicUrl), row);
       this.o.store.setDiscordMessage(row, at.channelId, at.messageId, this.iso());
+      this.o.store.markRendered(row, row.renderVersion);
+      const current = this.o.store.get(row);
+      if (current && current.renderVersion > row.renderVersion) await this.redraw(current);
       this.o.logger.info('approval card posted', { actionId: row.actionId, projectId: row.projectId, pr: row.prNumber });
     } catch (err) {
       // Left without a message id: the next reconcile posts it again.
@@ -159,15 +167,26 @@ export class ApprovalService {
     }
   }
 
-  /** Redraw from the stored row. A failed edit stays flagged in SQLite and is retried by reconcile. */
-  private async redraw(row: ApprovalRow): Promise<void> {
-    if (!row.discordChannelId || !row.discordMessageId) return;
-    this.o.store.setNeedsRedraw(row, true);
-    try {
-      await this.o.presenter.update(buildCardView(row, this.o.cezarPublicUrl), row, { channelId: row.discordChannelId, messageId: row.discordMessageId });
-      this.o.store.setNeedsRedraw(row, false);
-    } catch (err) {
-      this.o.logger.error('updating approval card failed; will retry', { err, actionId: row.actionId });
+  /**
+   * Redraw from the stored row. Every displayed-state change bumps `render_version`
+   * in the same SQLite statement, so a crash or a failed edit leaves the row dirty
+   * for reconcile. After an edit lands, a newer version (another writer, another
+   * process) triggers another redraw, so a stale edit that lands last is overwritten.
+   */
+  private async redraw(input: ApprovalRow): Promise<void> {
+    let row = this.o.store.get(input) ?? input;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (!row.discordChannelId || !row.discordMessageId) return;
+      try {
+        await this.o.presenter.update(buildCardView(row, this.o.cezarPublicUrl), row, { channelId: row.discordChannelId, messageId: row.discordMessageId });
+      } catch (err) {
+        this.o.logger.error('updating approval card failed; will retry', { err, actionId: row.actionId });
+        return;
+      }
+      this.o.store.markRendered(row, row.renderVersion);
+      const current = this.o.store.get(row);
+      if (!current || current.renderVersion <= row.renderVersion) return;
+      row = current;
     }
   }
 
@@ -278,7 +297,7 @@ export class ApprovalService {
     const lines = [
       `**${row.title ?? `PR #${row.prNumber}`}** (#${row.prNumber})`,
       `프로젝트: \`${row.projectId}\``,
-      `제안 head: \`${row.headSha ? row.headSha.slice(0, 12) : '없음'}\` · 방식: ${row.method ?? '기본값'}`,
+      `제안 head: \`${row.headSha ? shortSha(row.headSha) : '없음'}\` · 방식: ${row.method ?? '기본값'}`,
       `Cezar 상태: ${row.cezarStatus}${row.result ? ` — ${redact(row.result).slice(0, 300)}` : ''}`,
     ];
     try {
@@ -288,7 +307,7 @@ export class ApprovalService {
         const s = ms.state;
         lines.push(
           ...(isGithubUrl(s.url) ? [`PR: ${s.url}`] : []),
-          `브랜치: \`${s.headRef}\` → \`${s.baseRef}\` · 현재 head \`${s.headSha.slice(0, 12)}\`${row.headSha && s.headSha !== row.headSha ? ' ⚠️ 제안 이후 변경됨' : ''}`,
+          `브랜치: \`${s.headRef}\` → \`${s.baseRef}\` · 현재 head \`${shortSha(s.headSha)}\`${row.headSha && s.headSha !== row.headSha ? ' ⚠️ 제안 이후 변경됨' : ''}`,
           `상태: ${s.state}${s.isDraft ? ' (draft)' : ''} · 충돌: ${s.mergeable} · 리뷰: ${reviewLabel(s)}`,
           `CI: ${summarizeChecks(s)}`,
           ...s.checks.slice(0, 10).map((c) => `• ${c.name}: ${c.state}`),

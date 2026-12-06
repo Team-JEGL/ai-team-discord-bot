@@ -403,7 +403,9 @@ describe('web synchronisation and recovery', () => {
     store.claim({ managerId: MANAGER_ID, actionId: c.id }, OWNER, 'approve', NOW.toISOString(), 'other-process');
     await service.reconcile();
     expect(store.get({ managerId: MANAGER_ID, actionId: c.id })!.phase).toBe('claimed');
-    expect(presenter.last(c.id)!.buttonsEnabled).toBe(true); // drawn before the claim; no reopen redraw happened
+    // The live claim is shown as in progress (buttons off), not reopened.
+    expect(presenter.last(c.id)!.buttonsEnabled).toBe(false);
+    expect(presenter.last(c.id)!.statusLabel).toContain('처리 중');
   });
 
   it('never reopens a claim whose decision may have been sent (restart after send reservation)', async () => {

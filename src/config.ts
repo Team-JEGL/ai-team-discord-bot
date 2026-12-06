@@ -17,11 +17,22 @@ const loopbackHttpUrl = z
     return host === 'localhost' || host === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
   }, 'must point at a loopback host (127.0.0.0/8, ::1 or localhost)');
 
+/** A link that is safe to publish in Discord: https, no credentials, no query or fragment. */
+export function isSafePublicLink(value: string | null | undefined): value is string {
+  if (typeof value !== 'string') return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.username === '' && url.password === '' && url.search === '' && url.hash === '';
+  } catch {
+    return false;
+  }
+}
+
 const httpsUrl = z
   .string()
   .trim()
   .url()
-  .refine((value) => new URL(value).protocol === 'https:', 'must be an https URL');
+  .refine(isSafePublicLink, 'must be an https URL without credentials, query or fragment');
 
 const positiveInt = (fallback: number, min: number, max: number) =>
   z.coerce.number().int().min(min).max(max).default(fallback);

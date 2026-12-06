@@ -33,6 +33,10 @@ export interface ApprovalRow {
   discordMessageId: string | null;
   prUrl: string | null;
   claimOwner: string | null;
+  /** Bumped by a trigger in the same statement as any displayed-state change. */
+  renderVersion: number;
+  /** Highest version known to have been drawn in Discord. */
+  renderedVersion: number;
   needsRedraw: boolean;
   updatedAt: string;
 }
@@ -71,7 +75,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   discord_message_id TEXT,
   pr_url TEXT,
   claim_owner TEXT,
-  needs_redraw INTEGER NOT NULL DEFAULT 0,
+  render_version INTEGER NOT NULL DEFAULT 0,
+  rendered_version INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (manager_id, action_id)
@@ -123,7 +128,9 @@ function toRow(r: SqlRow): ApprovalRow {
     discordMessageId: s('discord_message_id'),
     prUrl: s('pr_url'),
     claimOwner: s('claim_owner'),
-    needsRedraw: Number(r.needs_redraw) === 1,
+    renderVersion: Number(r.render_version),
+    renderedVersion: Number(r.rendered_version),
+    needsRedraw: Number(r.render_version) > Number(r.rendered_version),
     updatedAt: String(r.updated_at),
   };
 }
@@ -136,6 +143,7 @@ export class BotStore {
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
+    this.migrate();
     if (file !== ':memory:') {
       try {
         fs.chmodSync(file, 0o600);
@@ -147,6 +155,33 @@ export class BotStore {
 
   shutdown(): void {
     this.db.close();
+  }
+
+  /**
+   * Idempotent forward migration for databases created by an earlier build:
+   * adds missing columns (existing rows, ids and sent markers are kept) and
+   * (re)creates the render-version trigger.
+   */
+  private migrate(): void {
+    const have = new Set((this.db.prepare('PRAGMA table_info(approvals)').all() as SqlRow[]).map((r) => String(r.name)));
+    const add: Array<[string, string]> = [
+      ['pr_url', 'TEXT'],
+      ['claim_owner', 'TEXT'],
+      ['render_version', 'INTEGER NOT NULL DEFAULT 0'],
+      ['rendered_version', 'INTEGER NOT NULL DEFAULT 0'],
+    ];
+    for (const [name, type] of add) if (!have.has(name)) this.db.exec(`ALTER TABLE approvals ADD COLUMN ${name} ${type}`);
+    if (have.has('needs_redraw')) this.db.exec('UPDATE approvals SET render_version = rendered_version + 1 WHERE needs_redraw = 1');
+    this.db.exec(`
+      DROP TRIGGER IF EXISTS approvals_render_version;
+      CREATE TRIGGER approvals_render_version
+      AFTER UPDATE OF cezar_status, result, phase, close_reason, claim_id, decision, decided_by, decided_at, pr_url ON approvals
+      FOR EACH ROW
+      BEGIN
+        UPDATE approvals SET render_version = OLD.render_version + 1 WHERE rowid = NEW.rowid;
+      END;
+      PRAGMA user_version = 2;
+    `);
   }
 
   get(key: ApprovalKey): ApprovalRow | undefined {
@@ -275,13 +310,16 @@ export class BotStore {
     return true;
   }
 
-  setNeedsRedraw(key: ApprovalKey, dirty: boolean): void {
-    this.db.prepare('UPDATE approvals SET needs_redraw = ? WHERE manager_id = ? AND action_id = ?').run(dirty ? 1 : 0, key.managerId, key.actionId);
+  /** Record that `version` has been drawn. Never moves backwards, so a late stale edit cannot mark newer state as shown. */
+  markRendered(key: ApprovalKey, version: number): void {
+    this.db
+      .prepare('UPDATE approvals SET rendered_version = MAX(rendered_version, ?) WHERE manager_id = ? AND action_id = ?')
+      .run(version, key.managerId, key.actionId);
   }
 
   listNeedsRedraw(managerId: string): ApprovalRow[] {
     return (
-      this.db.prepare('SELECT * FROM approvals WHERE manager_id = ? AND needs_redraw = 1 AND discord_message_id IS NOT NULL ORDER BY seq').all(managerId) as SqlRow[]
+      this.db.prepare('SELECT * FROM approvals WHERE manager_id = ? AND render_version > rendered_version AND discord_message_id IS NOT NULL ORDER BY seq').all(managerId) as SqlRow[]
     ).map(toRow);
   }
 

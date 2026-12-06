@@ -1,6 +1,7 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from 'discord.js';
 import type { CardView } from '../approvals/view.js';
-import { isGithubUrl } from '../approvals/service.js';
+import { isGithubUrl, shortSha } from '../approvals/service.js';
+import { isSafePublicLink } from '../config.js';
 import { redact } from '../log.js';
 import { approvalCustomId } from './access.js';
 
@@ -35,7 +36,7 @@ export function renderApprovalMessage(view: CardView, actionId: string) {
       { name: '상태', value: view.statusLabel, inline: true },
       { name: '프로젝트', value: safeText(`\`${view.projectId}\``, 200), inline: true },
       { name: 'PR', value: isGithubUrl(view.prUrl) ? `[#${view.prNumber}](${view.prUrl})` : `#${view.prNumber}`, inline: true },
-      { name: '제안 head', value: view.headSha && /^[0-9a-f]{7,64}$/i.test(view.headSha) ? `\`${view.headSha.slice(0, 12)}\`` : '없음', inline: true },
+      { name: '제안 head', value: view.headSha ? `\`${shortSha(view.headSha)}\`` : '없음', inline: true },
       { name: '병합 방식', value: view.method ? safeText(view.method, 20) : '미지정', inline: true },
     )
     .setFooter({ text: `action ${actionId}` })
@@ -43,7 +44,7 @@ export function renderApprovalMessage(view: CardView, actionId: string) {
   if (view.reason) embed.setDescription(safeText(view.reason, 2000));
   if (view.note) embed.addFields({ name: '안내', value: safeText(view.note, 1024) });
   if (view.decidedBy && /^\d{17,20}$/.test(view.decidedBy)) embed.addFields({ name: '결정자', value: `<@${view.decidedBy}>`, inline: true });
-  if (view.cezarUrl) embed.addFields({ name: 'Cezar', value: `[웹에서 열기](${view.cezarUrl})`, inline: true });
+  if (isSafePublicLink(view.cezarUrl)) embed.addFields({ name: 'Cezar', value: `[웹에서 열기](${view.cezarUrl})`, inline: true });
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder().setCustomId(approvalCustomId('approve', actionId)).setLabel('승인').setStyle(ButtonStyle.Success).setDisabled(!view.buttonsEnabled),
