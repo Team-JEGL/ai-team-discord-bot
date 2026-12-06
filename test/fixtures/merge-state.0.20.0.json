@@ -1,0 +1,36 @@
+{
+  "available": true,
+  "mergeState": {
+    "number": 7,
+    "title": "feat: approvals",
+    "url": "https://github.com/Team-JEGL/ai-team-discord-bot/pull/7",
+    "state": "open",
+    "isDraft": false,
+    "headRef": "feat/approvals",
+    "baseRef": "main",
+    "headSha": "0123456789abcdef0123456789abcdef01234567",
+    "mergeable": "mergeable",
+    "reviewDecision": "not-required",
+    "checks": [
+      {
+        "name": "ci / test",
+        "state": "passing",
+        "required": null,
+        "url": "https://github.com/Team-JEGL/ai-team-discord-bot/actions/runs/1"
+      }
+    ],
+    "checksTier": "detailed",
+    "methods": [
+      "merge",
+      "squash",
+      "rebase"
+    ],
+    "defaultMethod": "squash",
+    "eligibility": "ready",
+    "blockers": [],
+    "canMerge": true,
+    "canOverride": false,
+    "futureAdditiveField": "ignored"
+  },
+  "futureEnvelopeField": "ignored"
+}
