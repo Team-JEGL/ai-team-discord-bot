@@ -1,0 +1,143 @@
+/**
+ * Child-process helpers for the read-only CLI queries. Fixed argument lists only
+ * (nothing derived from user input), bounded time and output, stderr discarded
+ * (it may carry account details), and failures reduced to short fixed reasons.
+ */
+import { spawn } from 'node:child_process';
+import os from 'node:os';
+
+const MAX_OUTPUT = 1_000_000;
+
+export class QueryError extends Error {}
+
+export interface ExecResult {
+  stdout: string;
+  code: number | null;
+}
+
+/** Runs `cmd args` and collects stdout. Rejects with a sanitised `QueryError`. */
+export function execCapture(cmd: string, args: readonly string[], timeoutMs: number): Promise<ExecResult> {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(cmd, [...args], { stdio: ['ignore', 'pipe', 'ignore'], cwd: os.homedir(), env: process.env });
+    } catch (err) {
+      reject(new QueryError(`${cmd} 실행 실패 (${(err as NodeJS.ErrnoException).code ?? 'spawn'})`));
+      return;
+    }
+    let out = '';
+    let done = false;
+    const finish = (fn: () => void) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const timer = setTimeout(() => finish(() => {
+      child.kill('SIGKILL');
+      reject(new QueryError(`${cmd} 응답 시간 초과 (${Math.round(timeoutMs / 1000)}초)`));
+    }), timeoutMs);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (c: string) => {
+      out += c;
+      if (out.length > MAX_OUTPUT) finish(() => {
+        child.kill('SIGKILL');
+        reject(new QueryError(`${cmd} 출력이 너무 큼`));
+      });
+    });
+    child.on('error', (err: NodeJS.ErrnoException) => finish(() => reject(new QueryError(`${cmd} 실행 실패 (${err.code ?? 'error'})`))));
+    child.on('close', (code) => finish(() => resolve({ stdout: out, code })));
+  });
+}
+
+/** `<cmd> --version` → first version-looking token, or null. Never throws. */
+export async function cliVersion(cmd: string, timeoutMs = 15_000): Promise<string | null> {
+  try {
+    const r = await execCapture(cmd, ['--version'], timeoutMs);
+    const m = /\d+\.\d+\.\d+(?:[-+.][0-9A-Za-z.-]+)?/.exec(r.stdout);
+    return m ? m[0] : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Speaks newline-delimited JSON-RPC to a long-lived child (`codex app-server`):
+ * sends `initialize`, then exactly the whitelisted read method, returns its result
+ * and kills the child. Only methods in `allowed` can ever be sent.
+ */
+export function jsonRpcRead(
+  cmd: string,
+  args: readonly string[],
+  method: string,
+  allowed: ReadonlySet<string>,
+  timeoutMs: number,
+): Promise<unknown> {
+  if (!allowed.has(method)) return Promise.reject(new QueryError(`허용되지 않은 메서드: ${method}`));
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(cmd, [...args], { stdio: ['pipe', 'pipe', 'ignore'], cwd: os.homedir(), env: process.env });
+    } catch (err) {
+      reject(new QueryError(`${cmd} 실행 실패 (${(err as NodeJS.ErrnoException).code ?? 'spawn'})`));
+      return;
+    }
+    let buf = '';
+    let done = false;
+    const finish = (fn: () => void) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      child.stdin.end();
+      child.kill('SIGTERM');
+      setTimeout(() => child.kill('SIGKILL'), 2_000).unref();
+      fn();
+    };
+    const send = (msg: Record<string, unknown>) => {
+      if (typeof msg.method === 'string' && !allowed.has(msg.method)) throw new QueryError(`허용되지 않은 메서드: ${msg.method}`);
+      child.stdin.write(`${JSON.stringify(msg)}\n`);
+    };
+    const timer = setTimeout(() => finish(() => reject(new QueryError(`${cmd} 응답 시간 초과 (${Math.round(timeoutMs / 1000)}초)`))), timeoutMs);
+    child.on('error', (err: NodeJS.ErrnoException) => finish(() => reject(new QueryError(`${cmd} 실행 실패 (${err.code ?? 'error'})`))));
+    child.on('exit', () => finish(() => reject(new QueryError(`${cmd}가 응답 전에 종료됨`))));
+    child.stdin.on('error', () => undefined);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      buf += chunk;
+      if (buf.length > MAX_OUTPUT) {
+        finish(() => reject(new QueryError(`${cmd} 출력이 너무 큼`)));
+        return;
+      }
+      let i: number;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        let msg: { id?: unknown; error?: { code?: unknown }; result?: unknown };
+        try {
+          msg = JSON.parse(line) as typeof msg;
+        } catch {
+          continue;
+        }
+        if (msg.id === 1) {
+          if (msg.error) return finish(() => reject(new QueryError(`initialize 오류 (code ${String(msg.error?.code ?? '?')})`)));
+          try {
+            send({ method: 'initialized' });
+            send({ id: 2, method, params: null });
+          } catch (err) {
+            return finish(() => reject(err));
+          }
+        } else if (msg.id === 2) {
+          // The error message text is not forwarded: it could carry account details.
+          if (msg.error) return finish(() => reject(new QueryError(`${method} 오류 (code ${String(msg.error?.code ?? '?')})`)));
+          const result = msg.result;
+          return finish(() => resolve(result));
+        }
+      }
+    });
+    try {
+      send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'ai-team-usage-limits', version: '1.0.0' } } });
+    } catch (err) {
+      finish(() => reject(err));
+    }
+  });
+}
