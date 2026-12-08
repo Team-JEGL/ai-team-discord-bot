@@ -25,6 +25,7 @@ import {
 import { formatIso } from './schedule.js';
 import {
   defaultSubscriptionCollector,
+  fitEmbeds,
   renderSubscriptionEmbeds,
   subscriptionFailureEmbed,
   SubscriptionUsageSource,
@@ -393,7 +394,7 @@ export function createUsageFeature(ctx: FeatureContext, deps: UsageFeatureDeps =
           },
         ),
       ]);
-      return { embeds: [renderUsage(s, tz), ...(limits ?? [])].slice(0, 10) };
+      return { embeds: fitEmbeds([renderUsage(s, tz), ...(limits ?? [])]) };
     },
     onEvent(ev: SseEvent) {
       if (!watching || ev.event !== 'run' || !mentionsLimit(ev.data)) return;

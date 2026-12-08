@@ -167,3 +167,28 @@ export function subscriptionFailureEmbed(now: Date): APIEmbed {
     timestamp: now.toISOString(),
   };
 }
+
+/** Characters Discord counts toward the 6000-per-message embed total. */
+export function embedSize(e: APIEmbed): number {
+  return (e.title?.length ?? 0) + (e.description?.length ?? 0) + (e.footer?.text.length ?? 0) + (e.author?.name.length ?? 0) + (e.fields ?? []).reduce((n, f) => n + f.name.length + f.value.length, 0);
+}
+
+const TRIMMED = '\n… 일부 항목 생략 (Discord 길이 제한)';
+
+/**
+ * Keeps a reply within Discord's 10-embed / 6000-character limit so the whole
+ * reply is never rejected: the first `keep` embeds are untouched; fields of the
+ * later ones are dropped from the end (with a marker), then whole embeds.
+ */
+export function fitEmbeds(embeds: APIEmbed[], keep = 1, max = 5_900): APIEmbed[] {
+  const out: APIEmbed[] = embeds.slice(0, 10).map((e) => (e.fields ? { ...e, fields: [...e.fields] } : { ...e }));
+  const total = () => out.reduce((n, e) => n + embedSize(e), 0);
+  while (total() > max && out.length > keep) {
+    const last = out[out.length - 1]!;
+    if (last.fields && last.fields.length > 0) {
+      last.fields.pop();
+      if (!last.description?.endsWith(TRIMMED)) last.description = `${last.description ?? ''}${TRIMMED}`;
+    } else out.pop();
+  }
+  return out;
+}

@@ -4,11 +4,11 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { collectSubscriptionUsage, parseReport } from '../src/usage-limits/collect.js';
 import { main as cliMain } from '../src/usage-limits/cli.js';
-import { jsonRpcRead, QueryError } from '../src/usage-limits/proc.js';
+import { childEnv, jsonRpcRead, QueryError } from '../src/usage-limits/proc.js';
 import { usageReportSchema, type UsageReport } from '../src/usage-limits/schema.js';
 import { CODEX_ALLOWED, CODEX_METHOD, groupModels, parseAgyUsage, parseCodexRateLimits } from '../src/usage-limits/tools.js';
 import { BotStore } from '../src/db.js';
-import { progressBar, renderSubscriptionEmbeds, renderToolEmbed, resetLine, SubscriptionUsageSource } from '../src/features/operations/subscription.js';
+import { embedSize, fitEmbeds, progressBar, renderSubscriptionEmbeds, renderToolEmbed, resetLine, SubscriptionUsageSource } from '../src/features/operations/subscription.js';
 import { createUsageFeature } from '../src/features/operations/usage.js';
 import { CHANNELS } from './helpers.js';
 import { MANAGER_ID, opsWorld } from './fixtures/operations/world.js';
@@ -306,4 +306,41 @@ describe('/usage — subscription embeds', () => {
     expect(r.tools[0]).toMatchObject({ status: 'UNKNOWN', fromCache: true, lastSuccessAt: NOW.toISOString() });
     store.shutdown();
   });
+
+  it('fits the reply into the 6000-character embed budget without touching the Cezar embed', () => {
+    const big = (n: number) => ({ title: 't', description: 'd', fields: Array.from({ length: 20 }, (_, i) => ({ name: `f${i}`, value: 'x'.repeat(n) })) });
+    const first = { title: 'Cezar', description: 'y'.repeat(1000) };
+    const out = fitEmbeds([first, big(200), big(200), big(200)]);
+    expect(out[0]).toEqual(first);
+    expect(out.reduce((n, e) => n + embedSize(e), 0)).toBeLessThanOrEqual(5900);
+    expect(out.at(-1)!.description).toContain('일부 항목 생략');
+    expect(fitEmbeds([first, { title: 'a' }])).toEqual([first, { title: 'a' }]);
+  });
 });
+
+describe('usage-limits — child process hygiene', () => {
+  it('passes the CLIs their login environment but none of the bot credentials', () => {
+    const env = childEnv({ HOME: '/h', PATH: '/bin', CODEX_HOME: '/c', XDG_CONFIG_HOME: '/x', LC_ALL: 'C', DISCORD_BOT_TOKEN: 'secret', CEZAR_API_TOKEN: 's', GH_TOKEN: 's', GITHUB_TOKEN: 's', OPENAI_API_KEY: 's' });
+    expect(Object.keys(env).sort()).toEqual(['CODEX_HOME', 'HOME', 'LC_ALL', 'PATH', 'XDG_CONFIG_HOME']);
+  });
+
+  it('ignores server-to-client requests that reuse a response id', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-limits-'));
+    const server = path.join(dir, 'req.mjs');
+    fs.writeFileSync(
+      server,
+      `import readline from 'node:readline';
+readline.createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.id === 1) process.stdout.write(JSON.stringify({ id: 1, result: {} }) + '\\n');
+  if (m.id === 2) {
+    process.stdout.write(JSON.stringify({ id: 2, method: 'item/tool/requestUserInput', params: {} }) + '\\n');
+    process.stdout.write(JSON.stringify({ id: 2, result: { ok: true } }) + '\\n');
+  }
+});
+`,
+    );
+    await expect(jsonRpcRead(process.execPath, [server], CODEX_METHOD, CODEX_ALLOWED, 10_000)).resolves.toEqual({ ok: true });
+  });
+});
+

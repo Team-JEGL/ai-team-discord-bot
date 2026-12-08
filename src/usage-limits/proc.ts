@@ -10,6 +10,30 @@ const MAX_OUTPUT = 1_000_000;
 
 export class QueryError extends Error {}
 
+/** Environment passed to the CLIs: what they need to find their own login, nothing else (no bot/Cezar credentials). */
+const ENV_ALLOW = /^(HOME|PATH|USER|LOGNAME|SHELL|LANG|LANGUAGE|TZ|TMPDIR|TERM|NODE_OPTIONS|NVM_DIR|NVM_BIN|LC_\w+|XDG_\w+|CODEX_\w+|AGY_\w+|ANTIGRAVITY_\w+|HTTPS?_PROXY|https?_proxy|NO_PROXY|no_proxy|SSL_CERT_FILE|SSL_CERT_DIR|NODE_EXTRA_CA_CERTS)$/;
+
+export function childEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([k, v]) => v !== undefined && ENV_ALLOW.test(k)));
+}
+
+/** Kills the child's whole process group (wrappers such as npm shims included); falls back to the child. */
+function killTree(child: { pid?: number | undefined; kill(sig: NodeJS.Signals): boolean }, sig: NodeJS.Signals): void {
+  try {
+    if (child.pid !== undefined) {
+      process.kill(-child.pid, sig);
+      return;
+    }
+  } catch {
+    // group already gone or not a group leader
+  }
+  try {
+    child.kill(sig);
+  } catch {
+    // already exited
+  }
+}
+
 export interface ExecResult {
   stdout: string;
   code: number | null;
@@ -20,7 +44,7 @@ export function execCapture(cmd: string, args: readonly string[], timeoutMs: num
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawn(cmd, [...args], { stdio: ['ignore', 'pipe', 'ignore'], cwd: os.homedir(), env: process.env });
+      child = spawn(cmd, [...args], { stdio: ['ignore', 'pipe', 'ignore'], cwd: os.homedir(), env: childEnv(), detached: true });
     } catch (err) {
       reject(new QueryError(`${cmd} 실행 실패 (${(err as NodeJS.ErrnoException).code ?? 'spawn'})`));
       return;
@@ -34,14 +58,14 @@ export function execCapture(cmd: string, args: readonly string[], timeoutMs: num
       fn();
     };
     const timer = setTimeout(() => finish(() => {
-      child.kill('SIGKILL');
+      killTree(child, 'SIGKILL');
       reject(new QueryError(`${cmd} 응답 시간 초과 (${Math.round(timeoutMs / 1000)}초)`));
     }), timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (c: string) => {
       out += c;
       if (out.length > MAX_OUTPUT) finish(() => {
-        child.kill('SIGKILL');
+        killTree(child, 'SIGKILL');
         reject(new QueryError(`${cmd} 출력이 너무 큼`));
       });
     });
@@ -77,7 +101,7 @@ export function jsonRpcRead(
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawn(cmd, [...args], { stdio: ['pipe', 'pipe', 'ignore'], cwd: os.homedir(), env: process.env });
+      child = spawn(cmd, [...args], { stdio: ['pipe', 'pipe', 'ignore'], cwd: os.homedir(), env: childEnv(), detached: true });
     } catch (err) {
       reject(new QueryError(`${cmd} 실행 실패 (${(err as NodeJS.ErrnoException).code ?? 'spawn'})`));
       return;
@@ -89,8 +113,8 @@ export function jsonRpcRead(
       done = true;
       clearTimeout(timer);
       child.stdin.end();
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 2_000).unref();
+      killTree(child, 'SIGTERM');
+      setTimeout(() => killTree(child, 'SIGKILL'), 2_000).unref();
       fn();
     };
     const send = (msg: Record<string, unknown>) => {
@@ -112,12 +136,14 @@ export function jsonRpcRead(
       while ((i = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, i);
         buf = buf.slice(i + 1);
-        let msg: { id?: unknown; error?: { code?: unknown }; result?: unknown };
+        let msg: { id?: unknown; method?: unknown; error?: { code?: unknown }; result?: unknown };
         try {
           msg = JSON.parse(line) as typeof msg;
         } catch {
           continue;
         }
+        // Server-to-client requests/notifications carry `method`; only responses are matched by id.
+        if (msg.method !== undefined) continue;
         if (msg.id === 1) {
           if (msg.error) return finish(() => reject(new QueryError(`initialize 오류 (code ${String(msg.error?.code ?? '?')})`)));
           try {
