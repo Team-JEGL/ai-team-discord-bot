@@ -26,11 +26,12 @@ export const serverModule: FeatureModule = {
 export const usageModule: FeatureModule = {
   name: 'operations-usage',
   commands: [
-    cmd('usage', '에이전트 사용 한도 상태 (Cezar 공식 데이터만)'),
+    cmd('usage', '에이전트 사용 한도 상태 (Cezar 데이터 + Codex·Claude Code·agy 구독 한도)'),
     cmd('agents', '에이전트 연결 상태와 실행 중 태스크'),
   ],
   help: [
     '• `/usage` — Claude Code·Codex·Antigravity 연결 상태, Cezar가 기록한 사용 한도(재개 예정 시각 포함)와 실행 중 태스크의 사용률 창. 토큰 사용량·잔여 한도는 **확인 불가 (Cezar 0.20.0 API 미제공)**. 한도 도달/해제·연결 상태 변경만 `#usage`에 알림',
+    '• `/usage` 구독 한도 — Codex(`codex app-server` account/rateLimits/read)·Antigravity(`agy usage --json`)의 5시간·주간·모델 그룹별 사용률/잔여율, 프로그레스 바, 초기화 시각(KST)과 남은 시간, 마지막 조회 시각. Claude Code는 추론 없이 조회할 공식 방법이 없어 **N/A**. 조회 실패는 **UNKNOWN**(마지막 성공 캐시는 별도 표시)',
     '• `/agents` — 에이전트별 연결 상태와 실행 중 태스크',
   ],
   componentPrefixes: [],

@@ -41,6 +41,15 @@ const positiveInt = (fallback: number, min: number, max: number) =>
   z.coerce.number().int().min(min).max(max).default(fallback);
 
 const optionalSnowflake = z.preprocess((v) => (v === '' ? undefined : v), snowflake.optional());
+const executable = (fallback: string) =>
+  z.preprocess(
+    (v) => (v === '' ? undefined : v),
+    z
+      .string()
+      .trim()
+      .regex(/^(?:[A-Za-z0-9._-]+|\/[^\0\s]+)$/, 'must be a command name or an absolute path')
+      .default(fallback),
+  );
 const optionalString = z.preprocess((v) => (v === '' ? undefined : v), z.string().trim().min(1).optional());
 
 const envSchema = z.object({
@@ -105,6 +114,13 @@ const envSchema = z.object({
   BOT_SERVER_DISK_PCT: positiveInt(90, 1, 100),
   BOT_SERVER_TEMP_C: positiveInt(85, 30, 120),
   BOT_USAGE_CHECK_INTERVAL_SECONDS: positiveInt(600, 60, 86_400),
+  /** `/usage` subscription limits read from the Codex / agy CLIs (read-only, no model request). */
+  BOT_SUBSCRIPTION_USAGE: z.enum(['on', 'off']).default('on'),
+  /** Executables for the subscription query: a bare command name (looked up on PATH) or an absolute path. */
+  BOT_USAGE_CODEX_BIN: executable('codex'),
+  BOT_USAGE_AGY_BIN: executable('agy'),
+  BOT_USAGE_CLAUDE_BIN: executable('claude'),
+  BOT_USAGE_QUERY_TIMEOUT_SECONDS: positiveInt(30, 5, 120),
   /** The same alert (same dedup key) is not re-sent within this window. */
   BOT_ALERT_COOLDOWN_MINUTES: positiveInt(60, 1, 24 * 60),
   /** Per-channel ceiling on bot-initiated messages; excess notifications are dropped and logged. */
@@ -147,6 +163,8 @@ export interface FeatureConfig {
   dailyReport: { time: string; timeZone: string };
   server: { intervalMs: number; cpuPct: number; memPct: number; swapPct: number; diskPct: number; tempC: number };
   usageIntervalMs: number;
+  /** Subscription usage limits shown by `/usage` (see src/usage-limits). */
+  subscriptionUsage: { enabled: boolean; codexBin: string; agyBin: string; claudeBin: string; timeoutMs: number };
   alertCooldownMs: number;
   channelMaxPerMinute: number;
 }
@@ -158,6 +176,7 @@ export const DEFAULT_FEATURE_CONFIG: FeatureConfig = {
   dailyReport: { time: '22:00', timeZone: 'Asia/Seoul' },
   server: { intervalMs: 300_000, cpuPct: 90, memPct: 90, swapPct: 80, diskPct: 90, tempC: 85 },
   usageIntervalMs: 600_000,
+  subscriptionUsage: { enabled: true, codexBin: 'codex', agyBin: 'agy', claudeBin: 'claude', timeoutMs: 30_000 },
   alertCooldownMs: 3_600_000,
   channelMaxPerMinute: 20,
 };
@@ -242,6 +261,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
         tempC: e.BOT_SERVER_TEMP_C,
       },
       usageIntervalMs: e.BOT_USAGE_CHECK_INTERVAL_SECONDS * 1000,
+      subscriptionUsage: {
+        enabled: e.BOT_SUBSCRIPTION_USAGE === 'on',
+        codexBin: e.BOT_USAGE_CODEX_BIN,
+        agyBin: e.BOT_USAGE_AGY_BIN,
+        claudeBin: e.BOT_USAGE_CLAUDE_BIN,
+        timeoutMs: e.BOT_USAGE_QUERY_TIMEOUT_SECONDS * 1000,
+      },
       alertCooldownMs: e.BOT_ALERT_COOLDOWN_MINUTES * 60_000,
       channelMaxPerMinute: e.BOT_CHANNEL_MAX_PER_MINUTE,
     },

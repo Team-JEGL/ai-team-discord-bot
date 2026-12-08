@@ -37,7 +37,7 @@ export function testConfig(over: { apiUrl?: string; features?: Partial<BotConfig
     reconcileIntervalMs: 60_000,
     approvalMaxAgeMs: 72 * 3_600_000,
     historyPages: 3,
-    features: { ...DEFAULT_FEATURE_CONFIG, ...over.features },
+    features: { ...DEFAULT_FEATURE_CONFIG, subscriptionUsage: { ...DEFAULT_FEATURE_CONFIG.subscriptionUsage, enabled: false }, ...over.features },
   };
 }
 

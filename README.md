@@ -13,13 +13,14 @@ All commands are guild slash commands, owner-only, accepted only in the nine con
 | `#questions` | Open manager questions (`CEZ:ASK` cards) and task questions (`attentionRequest`) with option buttons, multi-select, or **직접 입력** (modal). One answer per question; answered-on-web closes the card. | `/questions` |
 | `#tasks` `#completed` `#errors` | Important task transitions (created, started, waiting, limit-wait, runner change, cancelled, resumed) / completions (done, review) / failures — **only with `BOT_TASK_NOTIFICATIONS=on`** (see *Webhook roles*). Cezar API outage + recovery and manager-reported CI/automation failures always go to `#errors`. | `/projects`, `/tasks [project] [status] [limit]`, `/task id`, `/stop id`, `/resume id [message]` (both behind a confirm button) |
 | `#server` | CPU, RAM, swap, disk, CPU temperature, uptime, Docker, `cezar` / `ssh-agent` / bot (user units), `cloudflared` (system unit). Threshold / service alerts with cooldown and one recovery message; a daily status board edited in place. | `/server` |
-| `#usage` | Agent availability (`/providers/status`) and usage-limit holds recorded by Cezar on tasks/manager turns. Posts only on change. | `/usage`, `/agents` |
+| `#usage` | Agent availability (`/providers/status`) and usage-limit holds recorded by Cezar on tasks/manager turns. Posts only on change. `/usage` also shows **subscription limits** per tool (Codex, Claude Code, agy): 5-hour / weekly / per-model-group usage and remaining %, progress bars, reset time (KST) and time left, last fetch — see [docs/usage-limits.md](docs/usage-limits.md). | `/usage`, `/agents` |
 | `#daily-report` | Daily report at `BOT_DAILY_REPORT_TIME` (default **22:00 Asia/Seoul**), once per local day, also when the bot comes up later that day. | `/report` |
 | any | | `/help`, `/status` |
 
 ### Not available from the official API (shown as "확인 불가", never estimated)
 
-- Claude Code / Codex / Antigravity token usage and remaining quota; provider usage windows are internal to Cezar (no HTTP route). Only limits Cezar recorded on a task (`usageLimitHolds`, `autoResumeAt`), a running task's `liveUsage.limits` and the manager's `resumeAt` are shown; reset times only when Cezar states them.
+- Claude Code subscription usage % (no official token-free source: shown as **N/A**); absolute usage / limit numbers for every tool (no source reports them). Codex and agy usage % come from their own CLIs, not from Cezar ([docs/usage-limits.md](docs/usage-limits.md)).
+- Token usage via Cezar; provider usage windows are internal to Cezar (no HTTP route). Only limits Cezar recorded on a task (`usageLimitHolds`, `autoResumeAt`), a running task's `liveUsage.limits` and the manager's `resumeAt` are shown; reset times only when Cezar states them.
 - Test results of a task, deployment failures, GitHub authentication errors as such (only indirectly via the manager snapshot's `prsUnavailable` / `pr-checks-failing`).
 - Commit links (task commits may be unpushed local SHAs; the branch is shown instead); PR merge time (the merge card has no decision timestamp; the daily report counts by proposal time and says so); "next plan" (derived from queued tasks only).
 - Change summary / CI on the approval card itself: CI and review come from Cezar's merge-state on **상세 보기** and before approval.
@@ -74,6 +75,7 @@ src/
   features/communication manager chat + mirror, questions (Phase 3)
   features/monitoring    projects/tasks, stop/resume, task notifications, outage alerts (Phase 4)
   features/operations    server checks, usage/agents, daily report + scheduler (Phase 5)
+  usage-limits/          subscription usage collector (Codex / Claude Code / agy) + JSON CLI — no Discord/Cezar dependency
   discord/               access policy, rendering, command routing, gateway client
   app.ts                 approval runtime + SSE fan-out to modules
   main.ts                process entry point

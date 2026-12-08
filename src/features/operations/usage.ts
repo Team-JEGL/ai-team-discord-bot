@@ -23,6 +23,14 @@ import {
   type Ctx,
 } from './data.js';
 import { formatIso } from './schedule.js';
+import {
+  defaultSubscriptionCollector,
+  fitEmbeds,
+  renderSubscriptionEmbeds,
+  subscriptionFailureEmbed,
+  SubscriptionUsageSource,
+  type SubscriptionCollector,
+} from './subscription.js';
 
 export interface LimitState {
   active: boolean;
@@ -342,8 +350,17 @@ function mentionsLimit(data: string): boolean {
   }
 }
 
-export function createUsageFeature(ctx: FeatureContext): UsageFeature {
+export interface UsageFeatureDeps {
+  /** Overrides the subscription collector (tests); default runs the read-only CLI queries. */
+  subscription?: SubscriptionCollector;
+}
+
+export function createUsageFeature(ctx: FeatureContext, deps: UsageFeatureDeps = {}): UsageFeature {
   const watch = new UsageWatch(ctx);
+  const sub = ctx.config.features.subscriptionUsage;
+  const subscription = sub.enabled || deps.subscription
+    ? new SubscriptionUsageSource(ctx.store.db, deps.subscription ?? defaultSubscriptionCollector(sub), ctx.now)
+    : undefined;
   const tz = ctx.config.features.dailyReport.timeZone;
   const log = ctx.logger.child({ component: 'ops-usage' });
   const channelId = ctx.config.discord.channels.usage;
@@ -365,8 +382,19 @@ export function createUsageFeature(ctx: FeatureContext): UsageFeature {
   return {
     check,
     async onCommand(inv): Promise<BotReply> {
-      const s = await collectUsage(ctx);
-      return { embeds: [inv.name === 'agents' ? renderAgents(s) : renderUsage(s, tz)] };
+      if (inv.name === 'agents') return { embeds: [renderAgents(await collectUsage(ctx))] };
+      // The Cezar view and the subscription query run side by side; neither can fail the other.
+      const [s, limits] = await Promise.all([
+        collectUsage(ctx),
+        subscription?.get().then(
+          (r) => renderSubscriptionEmbeds(r, ctx.now()),
+          (err: unknown) => {
+            log.warn('subscription usage query failed', { err: err instanceof Error ? err.name : 'error' });
+            return [subscriptionFailureEmbed(ctx.now())];
+          },
+        ),
+      ]);
+      return { embeds: fitEmbeds([renderUsage(s, tz), ...(limits ?? [])]) };
     },
     onEvent(ev: SseEvent) {
       if (!watching || ev.event !== 'run' || !mentionsLimit(ev.data)) return;
