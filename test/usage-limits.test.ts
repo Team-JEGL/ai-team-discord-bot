@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { collectSubscriptionUsage, parseReport } from '../src/usage-limits/collect.js';
 import { main as cliMain } from '../src/usage-limits/cli.js';
 import { childEnv, jsonRpcRead, QueryError } from '../src/usage-limits/proc.js';
@@ -86,7 +86,11 @@ rl.on('line', (line) => {
     expect(fs.readFileSync(log, 'utf8').trim().split('\n')).toEqual(['initialize', 'initialized', CODEX_METHOD]);
   });
 
-  it('reduces a JSON-RPC error to its code (no server text)', async () => {
+  it.each([
+    [-32000, 2, 'account/rateLimits/read 오류 (code -32000)'],
+    ['sk-synthetic-rpc-code', 1, 'initialize 오류 (code RPC_CODE_UNKNOWN)'],
+    ['sk-synthetic-rpc-code', 2, 'account/rateLimits/read 오류 (code RPC_CODE_UNKNOWN)'],
+  ])('sanitizes JSON-RPC error codes (%s, response %s)', async (code, responseId, reason) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-limits-'));
     const server = path.join(dir, 'err.mjs');
     fs.writeFileSync(
@@ -94,14 +98,14 @@ rl.on('line', (line) => {
       `import readline from 'node:readline';
 readline.createInterface({ input: process.stdin }).on('line', (l) => {
   const m = JSON.parse(l);
-  if (m.id === 1) process.stdout.write(JSON.stringify({ id: 1, result: {} }) + '\\n');
-  if (m.id === 2) process.stdout.write(JSON.stringify({ id: 2, error: { code: -32000, message: 'account FIXTURE-ACCOUNT-ID-0000 not signed in' } }) + '\\n');
+  if (m.id === ${responseId}) process.stdout.write(JSON.stringify({ id: m.id, error: { code: ${JSON.stringify(code)}, message: 'account FIXTURE-ACCOUNT-ID-0000 not signed in' } }) + '\\n');
+  else if (m.id === 1) process.stdout.write(JSON.stringify({ id: 1, result: {} }) + '\\n');
 });
 `,
     );
     const err = await jsonRpcRead(process.execPath, [server], CODEX_METHOD, CODEX_ALLOWED, 10_000).then(() => new Error("resolved"), (e: unknown) => e as Error);
     expect(err).toBeInstanceOf(QueryError);
-    expect(err.message).toBe('account/rateLimits/read 오류 (code -32000)');
+    expect(err.message).toBe(reason);
   });
 
   it('times out a silent server and reports a missing executable without details', async () => {
@@ -135,12 +139,12 @@ describe('usage-limits — agy usage --json', () => {
       },
     ]);
     expect(r.notes.join()).toContain('5시간 한도를 제공하지 않음');
-    expect(groupModels('Models within this group: A')).toEqual(['A']);
+    expect(groupModels('Models within this group: A')).toEqual(['UNKNOWN_MODEL']);
     expect(groupModels(undefined)).toEqual([]);
   });
 
   it('rejects a failed or malformed result', () => {
-    expect(() => parseAgyUsage({ status: 'ERROR' })).toThrow('agy usage 상태 ERROR');
+    expect(() => parseAgyUsage({ status: 'ERROR' })).toThrow('AGY_STATUS_UNKNOWN');
     expect(() => parseAgyUsage({ status: 'SUCCESS', command: {} })).toThrow(QueryError);
   });
 });
@@ -176,32 +180,84 @@ describe('usage-limits — collector', () => {
     expect(r.tools.find((t) => t.tool === 'agy')!.status).toBe('OK');
   });
 
-  it('a failed tool carries the last successful limits, marked as cache with their time', async () => {
-    const first = await collectSubscriptionUsage(fakeDeps());
-    const later = new Date(NOW.getTime() + 600_000);
-    const second = await collectSubscriptionUsage(
-      fakeDeps({ now: () => later, previous: first, agyRead: async () => Promise.reject(new QueryError('agy 응답 시간 초과 (30초)')) }),
-    );
-    const agy = second.tools.find((t) => t.tool === 'agy')!;
-    expect(agy).toMatchObject({ status: 'UNKNOWN', fromCache: true, lastSuccessAt: NOW.toISOString(), fetchedAt: later.toISOString(), error: 'agy 응답 시간 초과 (30초)' });
-    expect(agy.limits).toEqual(first.tools.find((t) => t.tool === 'agy')!.limits);
-    // A cache of a cache keeps the original success time.
-    const third = await collectSubscriptionUsage(fakeDeps({ previous: second, agyRead: async () => Promise.reject(new QueryError('x')) }));
-    expect(third.tools.find((t) => t.tool === 'agy')!.lastSuccessAt).toBe(NOW.toISOString());
-    expect(parseReport(JSON.stringify(third))).toEqual(third);
-    expect(parseReport('{"schemaVersion":2}')).toBeUndefined();
+  it.each([null, 'synthetic-other-account'])('a failed CLI lookup with account %s withholds previous figures', async (accountId) => {
+    const first = await collectSubscriptionUsage(fakeDeps({ codexRead: async () => ({ ...codexFixture(), accountId: 'synthetic-first-account' }) }));
+    const db = new BotStore(':memory:');
+    const collect = () => collectSubscriptionUsage(fakeDeps({ codexRead: async () => { throw new Error(JSON.stringify({ accountId })); } }));
+    const src = new SubscriptionUsageSource(db.db, async () => first, () => NOW, 0);
+    await src.get();
+    const restarted = new SubscriptionUsageSource(db.db, collect, () => NOW);
+    expect((await restarted.get()).tools[0]).toMatchObject({ status: 'UNKNOWN', fromCache: false, lastSuccessAt: null, limits: [] });
+    db.shutdown();
   });
 
-  it('cached windows whose reset time has passed are expired, not shown as current', async () => {
-    const first = await collectSubscriptionUsage(fakeDeps());
-    const later = new Date('2026-12-09T05:00:00.000Z'); // after the Codex 5-hour reset (04:15Z), before the weekly one
-    const r = await collectSubscriptionUsage(fakeDeps({ now: () => later, previous: first, codexRead: async () => Promise.reject(new QueryError('down')) }));
-    const codex = r.tools.find((t) => t.tool === 'codex')!;
-    expect(codex.fromCache).toBe(true);
-    expect(codex.limits.find((l) => l.id === 'codex:codex:five_hour')).toMatchObject({ expired: true, usedPercent: null, remainingPercent: null, limitReached: null });
-    expect(codex.limits.find((l) => l.id === 'codex:codex:weekly')).toMatchObject({ usedPercent: 100 });
-    const e = renderToolEmbed(codex, later);
-    expect(e.fields!.find((f) => f.name === '5시간 · 계정 전체 · ⏱ 만료')!.value).not.toContain('37');
+  it('keeps invalid and missing usage values unknown', async () => {
+    const r = await collectSubscriptionUsage(fakeDeps({
+      codexRead: async () => ({ rateLimits: { primary: { usedPercent: 102 }, secondary: {} } }),
+      agyRead: async () => ({ command: { data: { groups: [{ buckets: [{ remaining_fraction: -0.1 }, {}] }] } } }),
+    }));
+    for (const tool of [r.tools[0]!, r.tools[2]!]) {
+      expect(tool).toMatchObject({ status: 'UNKNOWN', error: 'USAGE_WINDOW_UNKNOWN', lastSuccessAt: null });
+      expect(tool.limits).toHaveLength(2);
+      for (const window of tool.limits) expect(window).toMatchObject({ usedPercent: null, remainingPercent: null, limitReached: null });
+      expect(renderToolEmbed(tool, NOW).fields?.[0]?.value).toContain('UNKNOWN');
+    }
+  });
+
+  it('expires reset windows even during the 30-second reuse interval', async () => {
+    const store = new BotStore(':memory:');
+    const reset = Date.parse('2026-12-09T04:15:00.000Z');
+    let now = new Date(reset - 1);
+    let calls = 0;
+    const src = new SubscriptionUsageSource(store.db, () => {
+      calls++;
+      return collectSubscriptionUsage(fakeDeps({ tools: ['codex'], now: () => now }));
+    }, () => now);
+    expect((await src.get()).tools[0]?.limits[0]?.usedPercent).toBe(37);
+    now = new Date(reset);
+    const report = await src.get();
+    expect(calls).toBe(1);
+    expect(report.tools[0]?.limits[0]).toMatchObject({ expired: true, usedPercent: null, remainingPercent: null });
+    expect(report.tools[0]?.limits[1]?.usedPercent).toBe(100);
+    store.shutdown();
+  });
+
+  it('keeps synthetic secrets out of Discord, SQLite, CLI output and the CLI cache', async () => {
+    const secret = 'sk-synthetic-secret-value';
+    const snapshot = { limitId: secret, limitName: secret, normalModelSlug: secret, planType: secret, rateLimitReachedType: secret, primary: { usedPercent: 45 } };
+    const agy = { status: 'SUCCESS', command: { data: { groups: [{
+      name: secret, description: `Models within this group: ${secret}`,
+      buckets: [{ id: secret, window: secret, remaining_fraction: 0.5 }],
+    }] } } };
+    const store = new BotStore(':memory:');
+    const collect = () => collectSubscriptionUsage(fakeDeps({ tools: ['codex', 'agy'], codexRead: async () => ({ rateLimitsByLimitId: { [secret]: snapshot } }), agyRead: async () => agy }));
+    const source = new SubscriptionUsageSource(store.db, collect, () => NOW);
+    const report = await source.get();
+    expect(report.tools[0]?.limits[0]).toMatchObject({ scope: 'UNKNOWN_MODEL', usedPercent: 45 });
+    expect(report.tools[1]?.limits[0]).toMatchObject({ scope: 'UNKNOWN_GROUP', models: ['UNKNOWN_MODEL'] });
+    expect(JSON.stringify(renderSubscriptionEmbeds(report, NOW))).not.toContain(secret);
+    expect(String(store.db.prepare('SELECT report FROM ops_subscription_usage_cache').get()?.report)).not.toContain(secret);
+    store.shutdown();
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-limits-'));
+    const executable = path.join(dir, 'agy');
+    const cache = path.join(dir, 'report.json');
+    vi.stubEnv('USAGE_AGY_BIN', executable);
+    try {
+      for (const response of [agy, { status: secret }]) {
+        // Seed the report from an older build to cover the separate CLI cache read path.
+        fs.writeFileSync(cache, JSON.stringify({ ...report, tools: [{ ...report.tools[1], notes: [secret] }] }));
+        fs.writeFileSync(executable, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.5.26; else printf '%s' '${JSON.stringify(response)}'; fi\n`, { mode: 0o755 });
+        let out = '';
+        let err = '';
+        expect(await cliMain(['--tool', 'agy', '--cache', cache, '--no-cezar'], { write: (s: string) => ((out += s), true) } as never, { write: (s: string) => ((err += s), true) } as never)).toBe(0);
+        expect(out + err + fs.readFileSync(cache, 'utf8')).not.toContain(secret);
+        if (response.status !== 'SUCCESS') expect(parseReport(out)?.tools[0]).toMatchObject({ error: 'AGY_STATUS_UNKNOWN', status: 'UNKNOWN', limits: [], fromCache: false });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('CLI prints the JSON report and writes the cache file (mode 600)', async () => {
@@ -210,15 +266,19 @@ describe('usage-limits — collector', () => {
     fs.writeFileSync(agy, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.5.26; else cat ${JSON.stringify(path.join(FIX, 'agy-usage.json'))}; fi\n`, { mode: 0o755 });
     const cache = path.join(dir, 'c', 'usage.json');
     let out = '';
-    process.env.USAGE_AGY_BIN = agy;
+    const claude = path.join(dir, 'claude');
+    fs.writeFileSync(claude, '#!/bin/sh\nprintf "2.1.337\\n"\n', { mode: 0o755 });
+    vi.stubEnv('USAGE_AGY_BIN', agy);
+    vi.stubEnv('USAGE_CLAUDE_BIN', claude);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(dir, 'synthetic-claude'));
     try {
       const code = await cliMain(['--tool', 'agy,claude', '--cache', cache, '--no-cezar', '--claude-state', path.join(dir, 'obs.json')], { write: (s: string) => ((out += s), true) } as never, { write: () => true } as never);
       expect(code).toBe(0);
     } finally {
-      delete process.env.USAGE_AGY_BIN;
+      vi.unstubAllEnvs();
     }
     const report = usageReportSchema.parse(JSON.parse(out));
-    expect(report.tools.map((t) => `${t.tool}:${t.status}:${t.cliVersion}`)).toEqual(['agy:OK:1.5.26', expect.stringMatching(/^claude:N\/A:/)]);
+    expect(report.tools.map((t) => `${t.tool}:${t.status}:${t.cliVersion}`)).toEqual(['agy:OK:1.5.26', 'claude:N/A:2.1.337']);
     expect(fs.statSync(cache).mode & 0o777).toBe(0o600);
     expect(parseReport(fs.readFileSync(cache, 'utf8'))?.tools[0]?.status).toBe('OK');
     expect(await cliMain(['--tool', 'gemini'], { write: () => true } as never, { write: () => true } as never)).toBe(2);
@@ -260,18 +320,11 @@ describe('/usage — subscription embeds', () => {
     for (const s of SECRETS) expect(all).not.toContain(s);
   });
 
-  it('UNKNOWN shows the failure and labels cached figures with the last success time', async () => {
-    const first = await collectSubscriptionUsage(fakeDeps());
-    const later = new Date(NOW.getTime() + 3_600_000);
-    const second = await collectSubscriptionUsage(fakeDeps({ now: () => later, previous: first, codexRead: async () => Promise.reject(new QueryError('codex 실행 실패 (ENOENT)')) }));
-    const e = renderToolEmbed(second.tools[0]!, later);
-    expect(e.description).toContain('🟠 **UNKNOWN** · 조회 실패: codex 실행 실패 (ENOENT)');
-    expect(e.description).toContain('⚠️ 아래 수치는 **캐시** — 마지막 성공 조회 2026-12-09 07:30 KST 기준 (현재 값 아님)');
-    expect(e.footer!.text).toBe('마지막 조회 2026-12-09 08:30 KST · 마지막 성공 조회 2026-12-09 07:30 KST');
-    const none = await collectSubscriptionUsage(fakeDeps({ codexRead: async () => Promise.reject(new QueryError('codex 실행 실패 (ENOENT)')) }));
-    const n = renderToolEmbed(none.tools[0]!, NOW);
-    expect(n.description).toContain('캐시 없음');
-    expect(n.fields!.map((f) => `${f.name}=${f.value}`)).toEqual(['5시간 · N/A=조회 실패 (UNKNOWN)', '주간 · N/A=조회 실패 (UNKNOWN)']);
+  it('UNKNOWN shows the failure without previous figures', async () => {
+    const report = await collectSubscriptionUsage(fakeDeps({ codexRead: async () => Promise.reject(new QueryError('codex 실행 실패 (ENOENT)')) }));
+    const embed = renderToolEmbed(report.tools[0]!, NOW);
+    expect(embed.description).toContain('🟠 **UNKNOWN** · 조회 실패: codex 실행 실패 (ENOENT)');
+    expect(embed.fields!.map((f) => `${f.name}=${f.value}`)).toEqual(['5시간 · N/A=조회 실패 (UNKNOWN)', '주간 · N/A=조회 실패 (UNKNOWN)']);
   });
 
   it('/usage keeps the Cezar embed first and appends one embed per tool; a collector failure does not break it', async () => {
@@ -280,7 +333,7 @@ describe('/usage — subscription embeds', () => {
     w.http.on('GET', '/workspace/runs-index', () => ({ runs: [] }));
     w.http.on('GET', `/workspace/managers/${MANAGER_ID}/messages?limit=20`, () => ({ messages: [], hasMore: false }));
     const inv = { name: 'usage', subcommand: null, userId: 'u', channelId: CHANNELS.usage, string: () => null, integer: () => null, boolean: () => null };
-    const ok = createUsageFeature(w.ctx, { subscription: (prev) => collectSubscriptionUsage(fakeDeps({ previous: prev })) });
+    const ok = createUsageFeature(w.ctx, { subscription: () => collectSubscriptionUsage(fakeDeps()) });
     const reply = await ok.onCommand!(inv);
     expect(reply.embeds!.map((e) => e.title)).toEqual(['에이전트 사용량 · 한도', 'Codex · 구독 사용 한도', 'Claude Code · 구독 사용 한도', 'Antigravity (agy) · 구독 사용 한도']);
 
@@ -300,9 +353,9 @@ describe('/usage — subscription embeds', () => {
     let t = NOW.getTime();
     let calls = 0;
     let fail = false;
-    const collect = async (prev: UsageReport | undefined) => {
+    const collect = async () => {
       calls++;
-      return collectSubscriptionUsage(fakeDeps({ now: () => new Date(t), previous: prev, ...(fail ? { codexRead: async () => Promise.reject(new QueryError('down')) } : {}) }));
+      return collectSubscriptionUsage(fakeDeps({ now: () => new Date(t), ...(fail ? { codexRead: async () => Promise.reject(new QueryError('down')) } : {}) }));
     };
     const src = new SubscriptionUsageSource(store.db, collect, () => new Date(t), 30_000);
     const [a, b] = await Promise.all([src.get(), src.get()]);
@@ -314,10 +367,11 @@ describe('/usage — subscription embeds', () => {
     fail = true;
     // A "restart": a new source on the same database starts from the persisted report.
     const again = new SubscriptionUsageSource(store.db, collect, () => new Date(t), 30_000);
-    expect(again.cached()?.generatedAt).toBe(NOW.toISOString());
+    const row = store.db.prepare('SELECT report FROM ops_subscription_usage_cache WHERE id = 1').get();
+    expect(parseReport(String(row?.report))?.generatedAt).toBe(NOW.toISOString());
     const r = await again.get();
     expect(calls).toBe(2);
-    expect(r.tools[0]).toMatchObject({ status: 'UNKNOWN', fromCache: true, lastSuccessAt: NOW.toISOString() });
+    expect(r.tools[0]).toMatchObject({ status: 'UNKNOWN', fromCache: false, lastSuccessAt: null });
     store.shutdown();
   });
 

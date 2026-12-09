@@ -6,8 +6,7 @@
  * Status of a tool:
  * - `OK`      — the live query succeeded now; `limits` are fresh.
  * - `N/A`     — no supported read-only interface exists for these figures (never guessed).
- * - `UNKNOWN` — the query failed now; `limits` may hold the last successful result
- *               (`fromCache: true`, its time in `lastSuccessAt`) or be empty.
+ * - `UNKNOWN` — the query failed or reported an invalid usage window.
  *
  * A figure the source does not provide is `null` (rendered as N/A) — never computed.
  * The single exception is `remainingPercent` = 100 − `usedPercent` (or the reverse when
@@ -61,7 +60,7 @@ export const toolUsageSchema = z.object({
   fetchedAt: z.string(),
   /** When `limits` were obtained by a successful query (ISO); `null` = never. */
   lastSuccessAt: z.string().nullable(),
-  /** `true` when the current attempt failed and `limits` come from `lastSuccessAt`. */
+  /** Retained for schema v1 consumers. Failed queries no longer reuse previous figures. */
   fromCache: z.boolean(),
   cliVersion: z.string().nullable(),
   source: z.object({
@@ -99,21 +98,21 @@ export function windowKind(minutes: number | null | undefined): { window: LimitW
 
 /** Builds a window from a reported used percentage. */
 export function fromUsedPercent(used: number | null, base: Omit<LimitWindow, 'usedPercent' | 'remainingPercent' | 'limitReached' | 'used' | 'limit' | 'unit'>): LimitWindow {
-  const ok = typeof used === 'number' && Number.isFinite(used);
-  const u = ok ? round1(Math.min(100, Math.max(0, used))) : null;
+  const ok = typeof used === 'number' && used >= 0 && used <= 100;
+  const u = ok ? round1(used) : null;
   return { ...base, usedPercent: u, remainingPercent: u === null ? null : round1(100 - u), used: null, limit: null, unit: null, limitReached: u === null ? null : u >= 100 };
 }
 
 /** Builds a window from a reported remaining fraction (0..1). */
 export function fromRemainingFraction(fraction: number | null, base: Omit<LimitWindow, 'usedPercent' | 'remainingPercent' | 'limitReached' | 'used' | 'limit' | 'unit'>): LimitWindow {
-  const ok = typeof fraction === 'number' && Number.isFinite(fraction);
-  const r = ok ? round1(Math.min(1, Math.max(0, fraction)) * 100) : null;
+  const ok = typeof fraction === 'number' && fraction >= 0 && fraction <= 1;
+  const r = ok ? round1(fraction * 100) : null;
   return { ...base, usedPercent: r === null ? null : round1(100 - r), remainingPercent: r, used: null, limit: null, unit: null, limitReached: r === null ? null : r <= 0 };
 }
 
 /** Epoch seconds → ISO, or null. */
 export function epochToIso(sec: unknown): string | null {
-  return typeof sec === 'number' && Number.isFinite(sec) && sec > 0 ? new Date(sec * 1000).toISOString() : null;
+  return typeof sec === 'number' && Number.isFinite(sec) && sec > 0 && sec <= 8.64e12 ? new Date(sec * 1000).toISOString() : null;
 }
 
 /** ISO string → normalised ISO, or null. */

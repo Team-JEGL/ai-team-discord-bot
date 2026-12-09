@@ -53,14 +53,21 @@ function readSettings(file: string): { json: Json; exists: boolean; mode: number
 function atomicWrite(file: string, text: string, mode: number): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, text, { mode });
+  fs.writeFileSync(tmp, text, { mode, flag: 'wx' });
   fs.renameSync(tmp, file);
 }
 
 function backup(file: string, now: Date): string {
   let target = `${file}.bak-${stamp(now)}`;
   for (let i = 1; fs.existsSync(target); i++) target = `${file}.bak-${stamp(now)}-${i}`;
-  fs.copyFileSync(file, target, fs.constants.COPYFILE_EXCL);
+  const contents = fs.readFileSync(file);
+  const fd = fs.openSync(target, 'wx', 0o600);
+  try {
+    fs.fchmodSync(fd, 0o600);
+    fs.writeFileSync(fd, contents);
+  } finally {
+    fs.closeSync(fd);
+  }
   return target;
 }
 
@@ -75,28 +82,28 @@ export interface InstallOptions {
 export interface InstallResult {
   action: 'installed' | 'already-installed' | 'uninstalled' | 'not-installed';
   backup: string | null;
-  previousCommand: string | null;
+  hadPreviousCommand: boolean;
 }
 
 export function install(o: InstallOptions): InstallResult {
   const now = o.now ?? new Date();
   const { json, exists, mode } = readSettings(o.settingsFile);
   const current = (typeof json.statusLine === 'object' && json.statusLine !== null ? json.statusLine : null) as Json | null;
-  if (current?.command === o.command) return { action: 'already-installed', backup: null, previousCommand: null };
-  const previousCommand = typeof current?.command === 'string' ? current.command : null;
-  if (o.dryRun) return { action: 'installed', backup: null, previousCommand };
+  if (current?.command === o.command) return { action: 'already-installed', backup: null, hadPreviousCommand: false };
+  const hadPreviousCommand = typeof current?.command === 'string';
+  if (o.dryRun) return { action: 'installed', backup: null, hadPreviousCommand };
   const bak = exists ? backup(o.settingsFile, now) : null;
   atomicWrite(o.originalFile, `${JSON.stringify({ savedAt: now.toISOString(), statusLine: current }, null, 2)}\n`, 0o600);
   const next: Json = { ...json, statusLine: { ...(current ?? {}), type: 'command', command: o.command } };
   atomicWrite(o.settingsFile, `${JSON.stringify(next, null, 2)}\n`, mode);
-  return { action: 'installed', backup: bak, previousCommand };
+  return { action: 'installed', backup: bak, hadPreviousCommand };
 }
 
 export function uninstall(o: Omit<InstallOptions, 'command'> & { command: string }): InstallResult {
   const now = o.now ?? new Date();
   const { json, exists, mode } = readSettings(o.settingsFile);
   const current = (typeof json.statusLine === 'object' && json.statusLine !== null ? json.statusLine : null) as Json | null;
-  if (!exists || current?.command !== o.command) return { action: 'not-installed', backup: null, previousCommand: null };
+  if (!exists || current?.command !== o.command) return { action: 'not-installed', backup: null, hadPreviousCommand: false };
   let saved: Json | null = null;
   try {
     const s = JSON.parse(fs.readFileSync(o.originalFile, 'utf8')) as { statusLine?: unknown };
@@ -104,14 +111,14 @@ export function uninstall(o: Omit<InstallOptions, 'command'> & { command: string
   } catch {
     saved = null;
   }
-  if (o.dryRun) return { action: 'uninstalled', backup: null, previousCommand: typeof saved?.command === 'string' ? saved.command : null };
+  if (o.dryRun) return { action: 'uninstalled', backup: null, hadPreviousCommand: typeof saved?.command === 'string' };
   const bak = backup(o.settingsFile, now);
   const next: Json = { ...json };
   if (saved) next.statusLine = saved;
   else delete next.statusLine;
   atomicWrite(o.settingsFile, `${JSON.stringify(next, null, 2)}\n`, mode);
   fs.rmSync(o.originalFile, { force: true });
-  return { action: 'uninstalled', backup: bak, previousCommand: typeof saved?.command === 'string' ? saved.command : null };
+  return { action: 'uninstalled', backup: bak, hadPreviousCommand: typeof saved?.command === 'string' };
 }
 
 export function main(argv: string[], out = process.stdout, err = process.stderr): number {
@@ -138,10 +145,10 @@ export function main(argv: string[], out = process.stdout, err = process.stderr)
   const opts = { settingsFile, originalFile: process.env.AI_USAGE_STATUSLINE_ORIGINAL || defaultOriginalPath(), command: wrapperCommand(process.execPath, wrapper), dryRun };
   try {
     const r = mode === 'install' ? install(opts) : uninstall(opts);
-    out.write(`${JSON.stringify({ ...r, settingsFile, command: opts.command, dryRun })}\n`);
+    out.write(`${JSON.stringify({ ...r, settingsFile, dryRun })}\n`);
     return 0;
-  } catch (e) {
-    err.write(`failed: ${(e as Error).message}\n`);
+  } catch {
+    err.write('STATUSLINE_SETTINGS_FAILED\n');
     return 1;
   }
 }

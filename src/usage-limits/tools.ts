@@ -44,11 +44,14 @@ export interface ToolDeps {
   cezarUrl?: string | undefined;
   /** Claude Code config directory whose account the numbers must belong to (default `CLAUDE_CONFIG_DIR` / `~/.claude`). */
   claudeConfigDir?: string | undefined;
+  /** Operator-confirmed Cezar profile for the Claude config directory. */
+  cezarClaudeProfile?: string | undefined;
   cezarRead?: ((accountKey: string) => Promise<ClaudeObservation | null>) | undefined;
 }
 
 export type FetchResult = Pick<ToolUsage, 'source' | 'plan' | 'usageAllowed' | 'limits' | 'notes'> & {
-  status: 'OK' | 'N/A';
+  status: 'OK' | 'N/A' | 'UNKNOWN';
+  error?: string;
   /** When the figures were obtained, if not "now" (observed sources). */
   lastSuccessAt?: string | null;
 };
@@ -62,27 +65,41 @@ export const CODEX_SOURCE = { interface: `codex app-server · ${CODEX_METHOD}`, 
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
-const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() !== '' ? v : null);
+const allowedValue = (value: unknown, allowed: readonly string[]): string | null =>
+  typeof value === 'string' && allowed.includes(value) ? value : null;
+
+const CODEX_LIMITS = ['codex', 'codex_fast'];
+const CODEX_MODELS = ['gpt-fast'];
+const CODEX_NAMES = ['GPT-Fast'];
+const CODEX_PLANS = ['free', 'go', 'plus', 'pro', 'team', 'business', 'enterprise', 'edu'];
+const AGY_GROUPS = ['Gemini Models'];
+const AGY_MODELS = ['Gemini 4 Hydrogen', 'Gemini 4 Helium'];
+
+function usageStatus(limits: LimitWindow[]): Pick<FetchResult, 'status' | 'error'> {
+  return limits.some((w) => w.usedPercent === null)
+    ? { status: 'UNKNOWN', error: 'USAGE_WINDOW_UNKNOWN' }
+    : { status: 'OK' };
+}
 
 /** Whitelisted parse of `GetAccountRateLimitsResponse`. Throws `QueryError` when no usage window is present. */
 export function parseCodexRateLimits(result: unknown): FetchResult {
   if (!isObj(result)) throw new QueryError(`${CODEX_METHOD} 응답 형식 오류`);
   const byId = isObj(result.rateLimitsByLimitId) ? Object.entries(result.rateLimitsByLimitId) : [];
-  const snapshots: Array<[string, unknown]> = byId.length > 0 ? byId : [[str(isObj(result.rateLimits) ? result.rateLimits.limitId : null) ?? 'codex', result.rateLimits]];
+  const snapshots: Array<[string, unknown]> = byId.length > 0 ? byId : [['codex', result.rateLimits]];
   const limits: LimitWindow[] = [];
   const notes: string[] = [];
   let plan: string | null = null;
-  for (const [key, snap] of snapshots.sort(([a], [b]) => (a === 'codex' ? -1 : b === 'codex' ? 1 : a.localeCompare(b)))) {
+  for (const [index, [key, snap]] of snapshots.sort(([a], [b]) => Number(b === 'codex') - Number(a === 'codex')).entries()) {
     if (!isObj(snap)) continue;
-    const limitId = str(snap.limitId) ?? key;
+    const limitId = allowedValue(snap.limitId ?? key, CODEX_LIMITS) ?? `UNKNOWN_LIMIT_${index}`;
     const account = limitId === 'codex';
-    const model = str(snap.normalModelSlug);
-    const scope = account ? '계정 전체' : (str(snap.limitName) ?? model ?? limitId);
-    if (account || plan === null) plan = str(snap.planType) ?? plan;
+    const model = allowedValue(snap.normalModelSlug, CODEX_MODELS);
+    const scope = account ? '계정 전체' : (allowedValue(snap.limitName, CODEX_NAMES) ?? model ?? 'UNKNOWN_MODEL');
+    if (account || plan === null) plan = allowedValue(snap.planType, CODEX_PLANS) ?? plan;
     for (const slot of ['primary', 'secondary'] as const) {
       const w = snap[slot];
       if (!isObj(w)) continue;
-      const minutes = typeof w.windowDurationMins === 'number' ? w.windowDurationMins : null;
+      const minutes = typeof w.windowDurationMins === 'number' && Number.isSafeInteger(w.windowDurationMins) && w.windowDurationMins > 0 ? w.windowDurationMins : null;
       const k = windowKind(minutes);
       limits.push(
         fromUsedPercent(typeof w.usedPercent === 'number' ? w.usedPercent : null, {
@@ -97,13 +114,13 @@ export function parseCodexRateLimits(result: unknown): FetchResult {
         }),
       );
     }
-    const reached = str(snap.rateLimitReachedType);
+    const reached = allowedValue(snap.rateLimitReachedType, ['rate_limit_reached']);
     if (reached) notes.push(`${scope}: 한도 도달 표시 (${reached})`);
     if (snap.spendControlReached === true) notes.push(`${scope}: 지출 한도 도달`);
   }
   if (limits.length === 0) throw new QueryError(`${CODEX_METHOD} 응답에 사용률 창 없음`);
   const allowed = typeof result.ordinaryUsageAllowed === 'boolean' ? result.ordinaryUsageAllowed : null;
-  return { status: 'OK', source: CODEX_SOURCE, plan, usageAllowed: allowed, limits, notes };
+  return { ...usageStatus(limits), source: CODEX_SOURCE, plan, usageAllowed: allowed, limits, notes };
 }
 
 // --- Antigravity (agy) ---------------------------------------------------
@@ -113,29 +130,29 @@ export const AGY_SOURCE = { interface: 'agy usage --json', official: true, note:
 
 /** `Models within this group: A, B` → `[A, B]`. */
 export function groupModels(description: unknown): string[] {
-  const d = str(description);
+  const d = typeof description === 'string' && description.length <= 256 ? description : null;
   const m = d ? /Models within this group:\s*(.+)$/i.exec(d.trim()) : null;
-  return m ? m[1]!.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  return m ? m[1]!.split(',').map((s) => AGY_MODELS.includes(s.trim()) ? s.trim() : 'UNKNOWN_MODEL') : [];
 }
 
 export function parseAgyUsage(json: unknown): FetchResult {
   if (!isObj(json)) throw new QueryError('agy usage 출력 형식 오류');
-  if (json.status !== undefined && json.status !== 'SUCCESS') throw new QueryError(`agy usage 상태 ${String(json.status).slice(0, 40)}`);
+  if (json.status !== undefined && json.status !== 'SUCCESS') throw new QueryError('AGY_STATUS_UNKNOWN');
   const data = isObj(json.command) && isObj(json.command.data) ? json.command.data : undefined;
   const groups = data && Array.isArray(data.groups) ? data.groups : undefined;
   if (!groups) throw new QueryError('agy usage 출력에 groups 없음');
   const limits: LimitWindow[] = [];
-  for (const g of groups) {
+  for (const [groupIndex, g] of groups.entries()) {
     if (!isObj(g)) continue;
-    const scope = str(g.name) ?? 'models';
+    const scope = allowedValue(g.name, AGY_GROUPS) ?? 'UNKNOWN_GROUP';
     const models = groupModels(g.description);
-    for (const b of Array.isArray(g.buckets) ? g.buckets : []) {
+    for (const [bucketIndex, b] of (Array.isArray(g.buckets) ? g.buckets : []).entries()) {
       if (!isObj(b)) continue;
-      const win = str(b.window);
-      const k = win === 'weekly' ? { window: 'weekly' as const, label: '주간', minutes: 10_080 } : win === 'five_hour' || win === '5h' ? { window: 'five_hour' as const, label: '5시간', minutes: 300 } : { window: 'other' as const, label: win ?? '기간 미확인', minutes: null };
+      const win = b.window;
+      const k = win === 'weekly' ? { window: 'weekly' as const, label: '주간', minutes: 10_080 } : win === 'five_hour' || win === '5h' ? { window: 'five_hour' as const, label: '5시간', minutes: 300 } : { window: 'other' as const, label: '기간 미확인', minutes: null };
       limits.push(
         fromRemainingFraction(typeof b.remaining_fraction === 'number' ? b.remaining_fraction : null, {
-          id: `agy:${str(b.id) ?? `${scope}:${k.label}`}`,
+          id: `agy:${allowedValue(b.id, ['gemini-weekly']) ?? `UNKNOWN_BUCKET_${groupIndex}_${bucketIndex}`}`,
           scopeKind: 'model-group',
           scope,
           models,
@@ -151,8 +168,8 @@ export function parseAgyUsage(json: unknown): FetchResult {
   const notes: string[] = [];
   if (!limits.some((l) => l.window === 'five_hour')) notes.push('agy는 5시간 한도를 제공하지 않음 (주간 한도만 보고)');
   const usage = isObj(json.usage) ? json.usage : undefined;
-  if (usage && typeof usage.total_tokens === 'number' && usage.total_tokens !== 0) notes.push(`조회 응답이 토큰 ${usage.total_tokens}개를 보고함`);
-  return { status: 'OK', source: AGY_SOURCE, plan: null, usageAllowed: null, limits, notes };
+  if (usage && typeof usage.total_tokens === 'number' && Number.isSafeInteger(usage.total_tokens) && usage.total_tokens > 0) notes.push(`조회 응답이 토큰 ${usage.total_tokens}개를 보고함`);
+  return { ...usageStatus(limits), source: AGY_SOURCE, plan: null, usageAllowed: null, limits, notes };
 }
 
 // --- Claude Code -----------------------------------------------------------
@@ -166,8 +183,8 @@ export const CLAUDE_SOURCE = {
 const CLAUDE_LABEL = { five_hour: { window: 'five_hour' as const, label: '5시간', minutes: 300 }, seven_day: { window: 'weekly' as const, label: '주간', minutes: 10_080 } };
 const SOURCE_NAME: Record<ClaudeObservation['source'], string> = { 'cezar-run': 'Cezar 태스크 기록(rate_limit_event)', statusline: 'Claude Code statusline' };
 
-export function claudeFromStore(store: ClaudeStoreFile | undefined, accountKey: string, now: Date, notes: string[]): FetchResult {
-  const merged = mergeObservations(store, accountKey, now);
+export function claudeFromStore(store: ClaudeStoreFile | undefined, accountKey: string, now: Date, notes: string[], cezarProfile?: string): FetchResult {
+  const merged = mergeObservations(store, accountKey, now, cezarProfile);
   const limits: LimitWindow[] = [];
   let newest: string | null = null;
   for (const key of ['five_hour', 'seven_day'] as const) {
@@ -192,15 +209,16 @@ export async function fetchClaude(deps: ToolDeps): Promise<FetchResult> {
   const notes: string[] = [];
   let fresh: ClaudeObservation | null = null;
   let primaryFailed = false;
-  if (deps.cezarRead || deps.cezarUrl) {
+  if (deps.cezarClaudeProfile && (deps.cezarRead || deps.cezarUrl)) {
     try {
-      fresh = deps.cezarRead ? await deps.cezarRead(accountKey) : await readCezarClaudeObservation({ baseUrl: deps.cezarUrl!, accountKey, timeoutMs: deps.timeoutMs });
+      fresh = deps.cezarRead ? await deps.cezarRead(accountKey) : await readCezarClaudeObservation({ baseUrl: deps.cezarUrl!, accountKey, claudeProfile: deps.cezarClaudeProfile, timeoutMs: deps.timeoutMs });
+      if (fresh?.accountKey !== accountKey || fresh.cezarProfile !== deps.cezarClaudeProfile) fresh = null;
       if (fresh) await recordObservation(file, fresh, now).catch(() => notes.push('관측값 기록 실패 (파일 잠금/쓰기) — 이번 조회에만 반영'));
     } catch (err) {
       primaryFailed = true;
       notes.push(`주 경로(Cezar) 조회 실패: ${err instanceof QueryError ? err.message : '예기치 않은 오류'} — 저장된 관측값으로 표시`);
     }
-  } else notes.push('주 경로(Cezar) 미설정 — 저장된 관측값만 사용');
+  } else notes.push('주 경로(Cezar) 주소 또는 계정 프로필 미설정 — 상태줄 관측값만 사용');
   let store: ClaudeStoreFile | undefined;
   try {
     store = readClaudeStore(file);
@@ -211,11 +229,11 @@ export async function fetchClaude(deps: ToolDeps): Promise<FetchResult> {
   if (fresh) {
     const k = `${fresh.source}|${fresh.accountKey}`;
     const prev = store?.observations[k];
-    if (!prev || Date.parse(prev.observedAt) < Date.parse(fresh.observedAt)) {
+    if (!prev || prev.cezarProfile !== fresh.cezarProfile || Date.parse(prev.observedAt) < Date.parse(fresh.observedAt)) {
       store = { schemaVersion: 1, updatedAt: now.toISOString(), observations: { ...(store?.observations ?? {}), [k]: fresh } };
     }
   }
-  const r = claudeFromStore(store, accountKey, now, notes);
+  const r = claudeFromStore(store, accountKey, now, notes, deps.cezarRead || deps.cezarUrl ? deps.cezarClaudeProfile : undefined);
   if (primaryFailed && r.limits.length === 0) throw new QueryError('주 경로(Cezar) 조회 실패, 저장된 관측값 없음');
   return r;
 }

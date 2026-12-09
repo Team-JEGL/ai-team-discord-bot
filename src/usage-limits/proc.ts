@@ -10,6 +10,10 @@ import path from 'node:path';
 
 const MAX_OUTPUT = 1_000_000;
 
+function rpcErrorCode(code: unknown): number | 'RPC_CODE_UNKNOWN' {
+  return typeof code === 'number' && Number.isSafeInteger(code) && code >= -2147483648 && code <= 2147483647 ? code : 'RPC_CODE_UNKNOWN';
+}
+
 export class QueryError extends Error {}
 
 /** Environment passed to the CLIs: what they need to find their own login, nothing else (no bot/Cezar credentials). */
@@ -100,7 +104,7 @@ export function resolveExecutable(cmd: string, env: NodeJS.ProcessEnv = process.
 export async function cliVersion(cmd: string, timeoutMs = 15_000): Promise<string | null> {
   try {
     const r = await execCapture(resolveExecutable(cmd), ['--version'], timeoutMs);
-    const m = /\d+\.\d+\.\d+(?:[-+.][0-9A-Za-z.-]+)?/.exec(r.stdout);
+    const m = /\b\d{1,6}\.\d{1,6}\.\d{1,6}\b/.exec(r.stdout);
     return m ? m[0] : null;
   } catch {
     return null;
@@ -167,7 +171,7 @@ export function jsonRpcRead(
         // Server-to-client requests/notifications carry `method`; only responses are matched by id.
         if (msg.method !== undefined) continue;
         if (msg.id === 1) {
-          if (msg.error) return finish(() => reject(new QueryError(`initialize 오류 (code ${String(msg.error?.code ?? '?')})`)));
+          if (msg.error) return finish(() => reject(new QueryError(`initialize 오류 (code ${rpcErrorCode(msg.error?.code)})`)));
           try {
             send({ method: 'initialized' });
             send({ id: 2, method, params: null });
@@ -176,7 +180,7 @@ export function jsonRpcRead(
           }
         } else if (msg.id === 2) {
           // The error message text is not forwarded: it could carry account details.
-          if (msg.error) return finish(() => reject(new QueryError(`${method} 오류 (code ${String(msg.error?.code ?? '?')})`)));
+          if (msg.error) return finish(() => reject(new QueryError(`${method} 오류 (code ${rpcErrorCode(msg.error?.code)})`)));
           const result = msg.result;
           return finish(() => resolve(result));
         }

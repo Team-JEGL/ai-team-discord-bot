@@ -24,9 +24,9 @@ Verified 2026-12-09: Cezar runs Claude headless (`claude --print --input-format 
 | Read by | `/usage` (and the CLI): GET runs-index + the 12 most recently active run records, newest Claude `liveUsage` | `dist/usage-limits/statusline.js`, run by Claude Code on each status-line refresh |
 | Stored as | slot `cezar-run|<account>` | slot `statusline|<account>` |
 
-**Shared file** `${XDG_STATE_HOME:-~/.local/state}/ai-team-usage/claude-rate-limits.json` (env `AI_USAGE_CLAUDE_STATE`, bot `BOT_USAGE_CLAUDE_STATE_FILE`), mode 600. Every write holds `<file>.lock` (O_EXCL, stale after 10 s, writers give up after a short wait) and replaces the file by temp file + rename; a slot only moves forward in observation time. Stored: source, account key, observation time, per window used % and reset time. Not stored: session id, paths, transcript, model text, account id, credentials.
+**Shared file** `${XDG_STATE_HOME:-~/.local/state}/ai-team-usage/claude-rate-limits.json` (env `AI_USAGE_CLAUDE_STATE`, bot `BOT_USAGE_CLAUDE_STATE_FILE`), mode 600. Every write holds `<file>.lock` (O_EXCL, stale after 10 s, writers give up after a short wait) and replaces the file by temp file + rename; a slot only moves forward in observation time. Stored: source, account key, observation time, per window used % and reset time, and the verified Cezar profile ID for Cezar observations. Not stored: session id, paths, transcript, model text, account id, credentials.
 
-**Account key** = first 16 hex of SHA-256 of the Claude Code config directory (`CLAUDE_CONFIG_DIR`, default `~/.claude`) — one login per directory. Only observations with the bot's account key (`BOT_USAGE_CLAUDE_CONFIG_DIR`, default `~/.claude`, the directory Cezar's Claude runs use) and the same window kind are compared.
+**Account key** = first 16 hex of SHA-256 of the Claude Code config directory (`CLAUDE_CONFIG_DIR`, default `~/.claude`) — one login per directory. Only observations with the bot's account key (`BOT_USAGE_CLAUDE_CONFIG_DIR`, default `~/.claude`, or `CLAUDE_CONFIG_DIR` when set) and the same window kind are compared. To enable the Cezar source, set `AI_USAGE_CEZAR_CLAUDE_PROFILE` to the Cezar profile ID for that same directory. The run must record the expected profile on every started agent step, and the observation must follow the latest step start. Earlier cached Cezar observations without profile attribution are ignored.
 
 **Selection** per window: the newest observation whose reset time is still ahead; ties prefer the primary source. When every observation of a window has reset, it is shown as **만료** with no percentage (never as current usage). Status: `OK` when at least one window is valid; `N/A` when there are none / all expired; `UNKNOWN` when the primary query failed and nothing valid is stored, or the file is unreadable.
 
@@ -48,9 +48,9 @@ Install backs up `~/.claude/settings.json` to `settings.json.bak-YYYYMMDD-HHMMSS
 | --- | --- | --- |
 | `OK` | Live query succeeded now | fresh; `lastSuccessAt = fetchedAt` |
 | `N/A` | No supported read-only interface | none (never guessed) |
-| `UNKNOWN` | Query failed now (`error` says why) | the last successful figures with `fromCache: true` and their `lastSuccessAt`, or none |
+| `UNKNOWN` | Query failed, or an expected usage value is missing or outside its range | Valid windows from the current query only |
 
-Tools are queried in parallel and isolated: one failure never hides the others. The bot stores the last report in SQLite (`ops_subscription_usage_cache`) and re-queries at most every 30 s.
+Tools are queried in parallel and isolated: one failure never hides the others. The bot stores the last report in SQLite (`ops_subscription_usage_cache`) and re-queries at most every 30 s. The in-memory report withholds each window after its reset time. A failed query does not reuse a previous report because the current CLI account cannot be verified.
 
 ## JSON (schema v1) — `src/usage-limits/schema.ts`
 
@@ -87,7 +87,7 @@ node dist/usage-limits/cli.js --tool codex,agy --cache ~/.local/state/ai-team-di
 node dist/usage-limits/cli.js --tool claude --cezar-url http://127.0.0.1:4321   # or --no-cezar (stored observations only)
 ```
 
-Exit code 0 whenever a report was printed (even with UNKNOWN tools); 2 for bad arguments. `--cache` reuses the previous report for failed tools and writes the new one (mode 600). Executables: `USAGE_CODEX_BIN`, `USAGE_AGY_BIN`, `USAGE_CLAUDE_BIN`.
+Exit code 0 whenever a report was printed (even with UNKNOWN tools); 2 for bad arguments. `--cache` writes the latest report (mode 600). Executables: `USAGE_CODEX_BIN`, `USAGE_AGY_BIN`, `USAGE_CLAUDE_BIN`.
 
 ## Bot configuration
 
@@ -97,7 +97,8 @@ Exit code 0 whenever a report was printed (even with UNKNOWN tools); 2 for bad a
 | `BOT_USAGE_CODEX_BIN` / `BOT_USAGE_AGY_BIN` / `BOT_USAGE_CLAUDE_BIN` | `codex` / `agy` / `claude` | command name on the service PATH, or an absolute path |
 | `BOT_USAGE_QUERY_TIMEOUT_SECONDS` | `30` | per-tool query timeout |
 | `BOT_USAGE_CLAUDE_STATE_FILE` | `~/.local/state/ai-team-usage/claude-rate-limits.json` | shared Claude observation file (absolute path) |
-| `BOT_USAGE_CLAUDE_CONFIG_DIR` | `~/.claude` | Claude config directory (= account) of Cezar's Claude runs |
+| `BOT_USAGE_CLAUDE_CONFIG_DIR` | `CLAUDE_CONFIG_DIR` or `~/.claude` | Claude config directory to report on |
+| `AI_USAGE_CEZAR_CLAUDE_PROFILE` | unset | Explicit Cezar profile ID for the same Claude config directory. Also applies to the standalone CLI. |
 
 Bare executable names are looked up on PATH, then in `~/.local/bin` (native Claude Code / agy installers), so `claude --version` works under a service PATH without `~/.local/bin`.
 
