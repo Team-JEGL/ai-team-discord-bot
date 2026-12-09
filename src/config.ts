@@ -121,6 +121,10 @@ const envSchema = z.object({
   BOT_USAGE_AGY_BIN: executable('agy'),
   BOT_USAGE_CLAUDE_BIN: executable('claude'),
   BOT_USAGE_QUERY_TIMEOUT_SECONDS: positiveInt(30, 5, 120),
+  /** Shared Claude Code observation file (status-line wrapper + Cezar task records). */
+  BOT_USAGE_CLAUDE_STATE_FILE: z.preprocess((v) => (v === '' ? undefined : v), z.string().trim().regex(/^\/[^\0]+$/, 'must be an absolute path').optional()),
+  /** Claude Code config directory of the account Cezar runs Claude with (default `~/.claude`). */
+  BOT_USAGE_CLAUDE_CONFIG_DIR: z.preprocess((v) => (v === '' ? undefined : v), z.string().trim().regex(/^\/[^\0]+$/, 'must be an absolute path').optional()),
   /** The same alert (same dedup key) is not re-sent within this window. */
   BOT_ALERT_COOLDOWN_MINUTES: positiveInt(60, 1, 24 * 60),
   /** Per-channel ceiling on bot-initiated messages; excess notifications are dropped and logged. */
@@ -164,7 +168,15 @@ export interface FeatureConfig {
   server: { intervalMs: number; cpuPct: number; memPct: number; swapPct: number; diskPct: number; tempC: number };
   usageIntervalMs: number;
   /** Subscription usage limits shown by `/usage` (see src/usage-limits). */
-  subscriptionUsage: { enabled: boolean; codexBin: string; agyBin: string; claudeBin: string; timeoutMs: number };
+  subscriptionUsage: {
+    enabled: boolean;
+    codexBin: string;
+    agyBin: string;
+    claudeBin: string;
+    timeoutMs: number;
+    claudeStateFile?: string | undefined;
+    claudeConfigDir?: string | undefined;
+  };
   alertCooldownMs: number;
   channelMaxPerMinute: number;
 }
@@ -267,6 +279,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BotConfig {
         agyBin: e.BOT_USAGE_AGY_BIN,
         claudeBin: e.BOT_USAGE_CLAUDE_BIN,
         timeoutMs: e.BOT_USAGE_QUERY_TIMEOUT_SECONDS * 1000,
+        claudeStateFile: e.BOT_USAGE_CLAUDE_STATE_FILE,
+        claudeConfigDir: e.BOT_USAGE_CLAUDE_CONFIG_DIR,
       },
       alertCooldownMs: e.BOT_ALERT_COOLDOWN_MINUTES * 60_000,
       channelMaxPerMinute: e.BOT_CHANNEL_MAX_PER_MINUTE,

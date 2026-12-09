@@ -45,6 +45,11 @@ export const limitWindowSchema = z.object({
   resetsAt: z.string().nullable(),
   /** `usedPercent >= 100` (or remaining 0); `null` when the percentage is unknown. */
   limitReached: z.boolean().nullable(),
+  /** Observed (not queried live) values: when and where they were seen. Absent for live queries. */
+  observedAt: z.string().nullable().optional(),
+  observedSource: z.string().nullable().optional(),
+  /** The reset time of the observed window has passed: the percentages are withheld (null). */
+  expired: z.boolean().optional(),
 });
 export type LimitWindow = z.infer<typeof limitWindowSchema>;
 

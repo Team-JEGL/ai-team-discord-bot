@@ -10,12 +10,16 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { collectSubscriptionUsage, parseReport } from './collect.js';
 import { TOOL_IDS, type ToolId } from './schema.js';
+import { isMain } from './main-guard.js';
 
 const HELP = `usage: ai-usage-limits [--tool codex,agy,claude] [--cache <file>] [--timeout <sec>] [--compact]
+                       [--cezar-url <loopback url> | --no-cezar] [--claude-state <file>]
 Prints the subscription usage-limit report (schemaVersion 1) as JSON.
+Claude Code: observations from Cezar task records (primary, default CEZAR_API_URL or
+http://127.0.0.1:4321) and the status-line wrapper, in the shared file (default
+$XDG_STATE_HOME/ai-team-usage/claude-rate-limits.json, env AI_USAGE_CLAUDE_STATE).
 Env: USAGE_CODEX_BIN, USAGE_AGY_BIN, USAGE_CLAUDE_BIN override the executables.
 `;
 
@@ -24,6 +28,8 @@ export async function main(argv: string[], out = process.stdout, err = process.s
   let cache: string | undefined;
   let timeoutMs = 30_000;
   let compact = false;
+  let cezarUrl: string | undefined = process.env.CEZAR_API_URL || 'http://127.0.0.1:4321';
+  let claudeStoreFile: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--tool') {
@@ -37,6 +43,9 @@ export async function main(argv: string[], out = process.stdout, err = process.s
     } else if (a === '--cache') cache = argv[++i];
     else if (a === '--timeout') timeoutMs = Math.max(1, Number(argv[++i])) * 1000;
     else if (a === '--compact') compact = true;
+    else if (a === '--cezar-url') cezarUrl = argv[++i];
+    else if (a === '--no-cezar') cezarUrl = undefined;
+    else if (a === '--claude-state') claudeStoreFile = argv[++i];
     else if (a === '-h' || a === '--help') {
       out.write(HELP);
       return 0;
@@ -64,6 +73,8 @@ export async function main(argv: string[], out = process.stdout, err = process.s
     codexBin: process.env.USAGE_CODEX_BIN || undefined,
     agyBin: process.env.USAGE_AGY_BIN || undefined,
     claudeBin: process.env.USAGE_CLAUDE_BIN || undefined,
+    cezarUrl,
+    claudeStoreFile,
   });
   const text = JSON.stringify(report, null, compact ? undefined : 2);
   if (cache) {
@@ -80,7 +91,7 @@ export async function main(argv: string[], out = process.stdout, err = process.s
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });

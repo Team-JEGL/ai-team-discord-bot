@@ -359,7 +359,7 @@ export function createUsageFeature(ctx: FeatureContext, deps: UsageFeatureDeps =
   const watch = new UsageWatch(ctx);
   const sub = ctx.config.features.subscriptionUsage;
   const subscription = sub.enabled || deps.subscription
-    ? new SubscriptionUsageSource(ctx.store.db, deps.subscription ?? defaultSubscriptionCollector(sub), ctx.now)
+    ? new SubscriptionUsageSource(ctx.store.db, deps.subscription ?? defaultSubscriptionCollector(sub, ctx.config.cezar.apiUrl), ctx.now)
     : undefined;
   const tz = ctx.config.features.dailyReport.timeZone;
   const log = ctx.logger.child({ component: 'ops-usage' });

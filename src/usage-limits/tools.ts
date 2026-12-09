@@ -24,7 +24,9 @@ import {
   type ToolId,
   type ToolUsage,
 } from './schema.js';
-import { cliVersion, execCapture, jsonRpcRead, QueryError } from './proc.js';
+import { cliVersion, execCapture, jsonRpcRead, QueryError, resolveExecutable } from './proc.js';
+import { claudeAccountKey, defaultClaudeStorePath, mergeObservations, readClaudeStore, recordObservation, StoreCorruptError, type ClaudeObservation, type ClaudeStoreFile } from './claude-store.js';
+import { readCezarClaudeObservation } from './cezar-claude.js';
 
 export interface ToolDeps {
   codexBin: string;
@@ -36,9 +38,20 @@ export interface ToolDeps {
   codexRead?: (() => Promise<unknown>) | undefined;
   agyRead?: (() => Promise<unknown>) | undefined;
   version?: ((tool: ToolId) => Promise<string | null>) | undefined;
+  /** Shared Claude observation file (status-line wrapper + Cezar ingest). */
+  claudeStoreFile?: string | undefined;
+  /** Loopback Cezar API base for the primary Claude source; unset = skip it. */
+  cezarUrl?: string | undefined;
+  /** Claude Code config directory whose account the numbers must belong to (default `CLAUDE_CONFIG_DIR` / `~/.claude`). */
+  claudeConfigDir?: string | undefined;
+  cezarRead?: ((accountKey: string) => Promise<ClaudeObservation | null>) | undefined;
 }
 
-export type FetchResult = Pick<ToolUsage, 'source' | 'plan' | 'usageAllowed' | 'limits' | 'notes'> & { status: 'OK' | 'N/A' };
+export type FetchResult = Pick<ToolUsage, 'source' | 'plan' | 'usageAllowed' | 'limits' | 'notes'> & {
+  status: 'OK' | 'N/A';
+  /** When the figures were obtained, if not "now" (observed sources). */
+  lastSuccessAt?: string | null;
+};
 
 // --- Codex ---------------------------------------------------------------
 
@@ -145,20 +158,66 @@ export function parseAgyUsage(json: unknown): FetchResult {
 // --- Claude Code -----------------------------------------------------------
 
 export const CLAUDE_SOURCE = {
-  interface: '없음',
+  interface: 'Cezar 태스크 기록 liveUsage(rate_limit_event) + statusline rate_limits',
   official: false,
-  note: '공식 비대화형 조회 인터페이스 없음: /usage는 세션 안의 대화형 명령, statusline rate_limits는 실행 중 세션의 상태줄 스크립트에만 전달됨',
+  note: '주 경로: Cezar가 Claude Code stream-json rate_limit_event(unifiedWindows)에서 기록한 값 — Claude Code 공식 문서에 없는 필드라 형식이 바뀌면 해당 값은 버림. 보조 경로: 공식 statusline rate_limits(대화형 세션). 추가 모델 호출 없음',
 };
 
-export function claudeNotAvailable(): FetchResult {
-  return {
-    status: 'N/A',
-    source: CLAUDE_SOURCE,
-    plan: null,
-    usageAllowed: null,
-    limits: [],
-    notes: ['추론 토큰 없이 5시간·주간 사용률을 얻는 공식 방법이 없어 N/A로 표시 (Cezar가 기록한 한도 도달·재개 시각은 기존 섹션 참고)'],
-  };
+const CLAUDE_LABEL = { five_hour: { window: 'five_hour' as const, label: '5시간', minutes: 300 }, seven_day: { window: 'weekly' as const, label: '주간', minutes: 10_080 } };
+const SOURCE_NAME: Record<ClaudeObservation['source'], string> = { 'cezar-run': 'Cezar 태스크 기록(rate_limit_event)', statusline: 'Claude Code statusline' };
+
+export function claudeFromStore(store: ClaudeStoreFile | undefined, accountKey: string, now: Date, notes: string[]): FetchResult {
+  const merged = mergeObservations(store, accountKey, now);
+  const limits: LimitWindow[] = [];
+  let newest: string | null = null;
+  for (const key of ['five_hour', 'seven_day'] as const) {
+    const m = merged[key];
+    if (!m) continue;
+    const k = CLAUDE_LABEL[key];
+    const base = { id: `claude:account:${k.window}`, scopeKind: 'account' as const, scope: '계정 전체', models: [], window: k.window, windowMinutes: k.minutes, label: k.label, resetsAt: m.resetsAt };
+    const w = fromUsedPercent(m.expired ? null : m.usedPercent, base);
+    limits.push({ ...w, observedAt: m.observedAt, observedSource: SOURCE_NAME[m.source], expired: m.expired });
+    if (!m.expired && (newest === null || Date.parse(m.observedAt) > Date.parse(newest))) newest = m.observedAt;
+  }
+  if (limits.length === 0) notes.push('저장된 관측값 없음 — Claude Code 작업이 실행되거나 대화형 세션의 상태줄이 갱신되면 수집됨');
+  else if (newest === null) notes.push('모든 관측값의 초기화 시각이 지나 만료됨 — 새 관측 전까지 현재 수치를 표시하지 않음');
+  return { status: newest === null ? 'N/A' : 'OK', source: CLAUDE_SOURCE, plan: null, usageAllowed: null, limits, notes, lastSuccessAt: newest };
+}
+
+/** Primary (Cezar) then the shared file; each source fails on its own. */
+export async function fetchClaude(deps: ToolDeps): Promise<FetchResult> {
+  const now = deps.now();
+  const file = deps.claudeStoreFile ?? defaultClaudeStorePath();
+  const accountKey = claudeAccountKey(deps.claudeConfigDir);
+  const notes: string[] = [];
+  let fresh: ClaudeObservation | null = null;
+  let primaryFailed = false;
+  if (deps.cezarRead || deps.cezarUrl) {
+    try {
+      fresh = deps.cezarRead ? await deps.cezarRead(accountKey) : await readCezarClaudeObservation({ baseUrl: deps.cezarUrl!, accountKey, timeoutMs: deps.timeoutMs });
+      if (fresh) await recordObservation(file, fresh, now).catch(() => notes.push('관측값 기록 실패 (파일 잠금/쓰기) — 이번 조회에만 반영'));
+    } catch (err) {
+      primaryFailed = true;
+      notes.push(`주 경로(Cezar) 조회 실패: ${err instanceof QueryError ? err.message : '예기치 않은 오류'} — 저장된 관측값으로 표시`);
+    }
+  } else notes.push('주 경로(Cezar) 미설정 — 저장된 관측값만 사용');
+  let store: ClaudeStoreFile | undefined;
+  try {
+    store = readClaudeStore(file);
+  } catch (err) {
+    if (!fresh) throw new QueryError(err instanceof StoreCorruptError ? `Claude 관측 ${err.message}` : 'Claude 관측 파일을 읽지 못함');
+    notes.push('관측 파일을 읽지 못함 — 이번 Cezar 값만 사용');
+  }
+  if (fresh) {
+    const k = `${fresh.source}|${fresh.accountKey}`;
+    const prev = store?.observations[k];
+    if (!prev || Date.parse(prev.observedAt) < Date.parse(fresh.observedAt)) {
+      store = { schemaVersion: 1, updatedAt: now.toISOString(), observations: { ...(store?.observations ?? {}), [k]: fresh } };
+    }
+  }
+  const r = claudeFromStore(store, accountKey, now, notes);
+  if (primaryFailed && r.limits.length === 0) throw new QueryError('주 경로(Cezar) 조회 실패, 저장된 관측값 없음');
+  return r;
 }
 
 // --- Dispatch --------------------------------------------------------------
@@ -166,13 +225,13 @@ export function claudeNotAvailable(): FetchResult {
 export async function fetchTool(tool: ToolId, deps: ToolDeps): Promise<FetchResult> {
   switch (tool) {
     case 'codex': {
-      const raw = deps.codexRead ? await deps.codexRead() : await jsonRpcRead(deps.codexBin, ['app-server'], CODEX_METHOD, CODEX_ALLOWED, deps.timeoutMs);
+      const raw = deps.codexRead ? await deps.codexRead() : await jsonRpcRead(resolveExecutable(deps.codexBin), ['app-server'], CODEX_METHOD, CODEX_ALLOWED, deps.timeoutMs);
       return parseCodexRateLimits(raw);
     }
     case 'agy': {
       let raw = deps.agyRead ? await deps.agyRead() : undefined;
       if (!deps.agyRead) {
-        const r = await execCapture(deps.agyBin, AGY_ARGS, deps.timeoutMs);
+        const r = await execCapture(resolveExecutable(deps.agyBin), AGY_ARGS, deps.timeoutMs);
         try {
           raw = JSON.parse(r.stdout);
         } catch {
@@ -182,7 +241,7 @@ export async function fetchTool(tool: ToolId, deps: ToolDeps): Promise<FetchResu
       return parseAgyUsage(raw);
     }
     case 'claude':
-      return claudeNotAvailable();
+      return fetchClaude(deps);
   }
 }
 

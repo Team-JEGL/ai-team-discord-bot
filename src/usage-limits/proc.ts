@@ -4,7 +4,9 @@
  * (it may carry account details), and failures reduced to short fixed reasons.
  */
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 
 const MAX_OUTPUT = 1_000_000;
 
@@ -74,10 +76,30 @@ export function execCapture(cmd: string, args: readonly string[], timeoutMs: num
   });
 }
 
+/**
+ * A bare command name is looked up on PATH and then in `~/.local/bin` (where the native
+ * Claude Code and agy installers put their launchers — often missing from a service PATH).
+ * Paths are returned unchanged; an unresolvable name is returned as is (spawn reports ENOENT).
+ */
+export function resolveExecutable(cmd: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (cmd.includes('/')) return cmd;
+  const dirs = [...(env.PATH ?? '').split(':').filter(Boolean), path.join(os.homedir(), '.local', 'bin')];
+  for (const d of dirs) {
+    const full = path.join(d, cmd);
+    try {
+      fs.accessSync(full, fs.constants.X_OK);
+      if (fs.statSync(full).isFile()) return full;
+    } catch {
+      // keep looking
+    }
+  }
+  return cmd;
+}
+
 /** `<cmd> --version` → first version-looking token, or null. Never throws. */
 export async function cliVersion(cmd: string, timeoutMs = 15_000): Promise<string | null> {
   try {
-    const r = await execCapture(cmd, ['--version'], timeoutMs);
+    const r = await execCapture(resolveExecutable(cmd), ['--version'], timeoutMs);
     const m = /\d+\.\d+\.\d+(?:[-+.][0-9A-Za-z.-]+)?/.exec(r.stdout);
     return m ? m[0] : null;
   } catch {
