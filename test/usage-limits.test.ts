@@ -266,15 +266,19 @@ describe('usage-limits — collector', () => {
     fs.writeFileSync(agy, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.5.26; else cat ${JSON.stringify(path.join(FIX, 'agy-usage.json'))}; fi\n`, { mode: 0o755 });
     const cache = path.join(dir, 'c', 'usage.json');
     let out = '';
-    process.env.USAGE_AGY_BIN = agy;
+    const claude = path.join(dir, 'claude');
+    fs.writeFileSync(claude, '#!/bin/sh\nprintf "2.1.337\\n"\n', { mode: 0o755 });
+    vi.stubEnv('USAGE_AGY_BIN', agy);
+    vi.stubEnv('USAGE_CLAUDE_BIN', claude);
+    vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(dir, 'synthetic-claude'));
     try {
       const code = await cliMain(['--tool', 'agy,claude', '--cache', cache, '--no-cezar', '--claude-state', path.join(dir, 'obs.json')], { write: (s: string) => ((out += s), true) } as never, { write: () => true } as never);
       expect(code).toBe(0);
     } finally {
-      delete process.env.USAGE_AGY_BIN;
+      vi.unstubAllEnvs();
     }
     const report = usageReportSchema.parse(JSON.parse(out));
-    expect(report.tools.map((t) => `${t.tool}:${t.status}:${t.cliVersion}`)).toEqual(['agy:OK:1.5.26', expect.stringMatching(/^claude:N\/A:/)]);
+    expect(report.tools.map((t) => `${t.tool}:${t.status}:${t.cliVersion}`)).toEqual(['agy:OK:1.5.26', 'claude:N/A:2.1.337']);
     expect(fs.statSync(cache).mode & 0o777).toBe(0o600);
     expect(parseReport(fs.readFileSync(cache, 'utf8'))?.tools[0]?.status).toBe('OK');
     expect(await cliMain(['--tool', 'gemini'], { write: () => true } as never, { write: () => true } as never)).toBe(2);
