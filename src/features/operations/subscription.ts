@@ -24,8 +24,21 @@ CREATE TABLE IF NOT EXISTS ops_subscription_usage_cache (
 
 export type SubscriptionCollector = (previous: UsageReport | undefined) => Promise<UsageReport>;
 
-export function defaultSubscriptionCollector(cfg: { codexBin: string; agyBin: string; claudeBin: string; timeoutMs: number }): SubscriptionCollector {
-  return (previous) => collectSubscriptionUsage({ previous, codexBin: cfg.codexBin, agyBin: cfg.agyBin, claudeBin: cfg.claudeBin, timeoutMs: cfg.timeoutMs });
+export function defaultSubscriptionCollector(
+  cfg: { codexBin: string; agyBin: string; claudeBin: string; timeoutMs: number; claudeStateFile?: string | undefined; claudeConfigDir?: string | undefined },
+  cezarUrl?: string,
+): SubscriptionCollector {
+  return (previous) =>
+    collectSubscriptionUsage({
+      previous,
+      codexBin: cfg.codexBin,
+      agyBin: cfg.agyBin,
+      claudeBin: cfg.claudeBin,
+      timeoutMs: cfg.timeoutMs,
+      claudeStoreFile: cfg.claudeStateFile,
+      claudeConfigDir: cfg.claudeConfigDir,
+      cezarUrl,
+    });
 }
 
 /**
@@ -98,13 +111,29 @@ function windowField(w: LimitWindow, now: Date): APIEmbedField {
   const scope = w.scopeKind === 'account' ? w.scope : `${w.scope}${w.models.length > 0 ? ` (${w.models.join(', ')})` : ''}`;
   const reached = w.limitReached === true ? ' 🔴 한도 도달' : w.usedPercent !== null && w.usedPercent >= 80 ? ' 🟡' : '';
   const absolute = w.used !== null && w.limit !== null ? `${w.used} / ${w.limit}${w.unit ? ` ${w.unit}` : ''}` : 'N/A';
+  const observed = w.observedAt ? observedLine(w, now) : undefined;
+  if (w.expired) {
+    return {
+      name: safeText(`${w.label} · ${scope} · ⏱ 만료`, 256),
+      value: safeText([`${progressBar(null)} 만료 — 초기화 이후 새 관측 없음 (이전 수치는 현재 값이 아님)`, resetLine(w.resetsAt, now), observed].filter(Boolean).join('\n'), 1024),
+    };
+  }
   return {
     name: safeText(`${w.label} · ${scope}`, 256),
     value: safeText(
-      [`${progressBar(w.usedPercent)} ${pct(w.usedPercent)}${reached}`, `사용 ${pct(w.usedPercent)} · 잔여 ${pct(w.remainingPercent)}`, `사용량 / 한도: ${absolute}`, resetLine(w.resetsAt, now)].join('\n'),
+      [`${progressBar(w.usedPercent)} ${pct(w.usedPercent)}${reached}`, `사용 ${pct(w.usedPercent)} · 잔여 ${pct(w.remainingPercent)}`, `사용량 / 한도: ${absolute}`, resetLine(w.resetsAt, now), observed]
+        .filter(Boolean)
+        .join('\n'),
       1024,
     ),
   };
+}
+
+/** `관측: 2026-12-09 08:36 KST (12분 전) · Cezar 태스크 기록 · 유효` */
+export function observedLine(w: LimitWindow, now: Date): string {
+  const at = w.observedAt!;
+  const age = Math.max(0, now.getTime() - Date.parse(at));
+  return `관측: ${kst(at)} (${formatDuration(age)} 전) · ${w.observedSource ?? '출처 미상'} · ${w.expired ? '만료' : '유효'}`;
 }
 
 function color(t: ToolUsage): number {
@@ -117,10 +146,12 @@ function color(t: ToolUsage): number {
 
 function statusLine(t: ToolUsage): string {
   switch (t.status) {
-    case 'OK':
-      return t.limits.some((l) => l.limitReached === true) ? '🔴 **OK** · 실시간 조회 성공 · 한도 도달 항목 있음' : '🟢 **OK** · 실시간 조회 성공';
+    case 'OK': {
+      const how = t.limits.some((l) => l.observedAt) ? '유효한 최근 관측값' : '실시간 조회 성공';
+      return t.limits.some((l) => l.limitReached === true) ? `🔴 **OK** · ${how} · 한도 도달 항목 있음` : `🟢 **OK** · ${how}`;
+    }
     case 'N/A':
-      return `⚪ **N/A** · ${t.source.note ?? '조회 인터페이스 없음'}`;
+      return t.tool === 'claude' ? '⚪ **N/A** · 유효한 관측값 없음' : `⚪ **N/A** · ${t.source.note ?? '조회 인터페이스 없음'}`;
     case 'UNKNOWN':
       return [
         `🟠 **UNKNOWN** · 조회 실패: ${t.error ?? '원인 미상'}`,
@@ -134,7 +165,9 @@ export function renderToolEmbed(t: ToolUsage, now: Date): APIEmbed {
     t.plan ? `요금제: ${t.plan}` : undefined,
     t.usageAllowed === null ? undefined : `현재 사용 가능: ${t.usageAllowed ? '예' : '아니오'}`,
     `CLI ${t.cliVersion ?? '버전 확인 불가'}`,
-    `출처: ${t.source.interface}${t.status === 'N/A' ? '' : t.source.official ? ' (공식)' : ' (비공식)'}`,
+    t.tool === 'claude'
+      ? `출처: ${t.source.interface} — rate_limit_event는 Claude Code 공식 문서에 없는 필드(비공식), statusline rate_limits는 공식 문서 필드`
+      : `출처: ${t.source.interface}${t.status === 'N/A' ? '' : t.source.official ? ' (공식)' : ' (비공식)'}`,
   ].filter((x): x is string => x !== undefined);
   const fields: APIEmbedField[] = t.limits.map((w) => windowField(w, now));
   // Always say something about the 5-hour and weekly windows, even when not reported.
@@ -143,12 +176,13 @@ export function renderToolEmbed(t: ToolUsage, now: Date): APIEmbed {
   }
   if (t.notes.length > 0) fields.push({ name: '참고', value: safeText(t.notes.map((n) => `• ${n}`).join('\n'), 1024) });
   const lastOk = t.lastSuccessAt ? kst(t.lastSuccessAt) : '없음';
+  const observed = t.limits.some((l) => l.observedAt);
   return {
     title: safeText(`${t.displayName} · 구독 사용 한도`, 256),
     description: safeText([statusLine(t), meta.join(' · ')].join('\n'), 4096),
     color: color(t),
     fields: fields.slice(0, 25),
-    footer: { text: safeText(`마지막 조회 ${kst(t.fetchedAt)} · 마지막 성공 조회 ${lastOk}`, 2048) },
+    footer: { text: safeText(observed ? `마지막 조회 ${kst(t.fetchedAt)} · 마지막 유효 수집 ${lastOk}` : `마지막 조회 ${kst(t.fetchedAt)} · 마지막 성공 조회 ${lastOk}`, 2048) },
     timestamp: t.fetchedAt,
   };
 }

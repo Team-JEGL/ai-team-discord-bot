@@ -25,6 +25,8 @@ function fakeDeps(over: Partial<Parameters<typeof collectSubscriptionUsage>[0]> 
     codexRead: async () => codexFixture(),
     agyRead: async () => agyFixture(),
     version: async () => '9.9.9',
+    claudeStoreFile: path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'claude-store-')), 'obs.json'),
+    cezarRead: async () => null,
     ...over,
   };
 }
@@ -190,6 +192,18 @@ describe('usage-limits — collector', () => {
     expect(parseReport('{"schemaVersion":2}')).toBeUndefined();
   });
 
+  it('cached windows whose reset time has passed are expired, not shown as current', async () => {
+    const first = await collectSubscriptionUsage(fakeDeps());
+    const later = new Date('2026-12-09T05:00:00.000Z'); // after the Codex 5-hour reset (04:15Z), before the weekly one
+    const r = await collectSubscriptionUsage(fakeDeps({ now: () => later, previous: first, codexRead: async () => Promise.reject(new QueryError('down')) }));
+    const codex = r.tools.find((t) => t.tool === 'codex')!;
+    expect(codex.fromCache).toBe(true);
+    expect(codex.limits.find((l) => l.id === 'codex:codex:five_hour')).toMatchObject({ expired: true, usedPercent: null, remainingPercent: null, limitReached: null });
+    expect(codex.limits.find((l) => l.id === 'codex:codex:weekly')).toMatchObject({ usedPercent: 100 });
+    const e = renderToolEmbed(codex, later);
+    expect(e.fields!.find((f) => f.name === '5시간 · 계정 전체 · ⏱ 만료')!.value).not.toContain('37');
+  });
+
   it('CLI prints the JSON report and writes the cache file (mode 600)', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-limits-'));
     const agy = path.join(dir, 'agy');
@@ -198,7 +212,7 @@ describe('usage-limits — collector', () => {
     let out = '';
     process.env.USAGE_AGY_BIN = agy;
     try {
-      const code = await cliMain(['--tool', 'agy,claude', '--cache', cache], { write: (s: string) => ((out += s), true) } as never, { write: () => true } as never);
+      const code = await cliMain(['--tool', 'agy,claude', '--cache', cache, '--no-cezar', '--claude-state', path.join(dir, 'obs.json')], { write: (s: string) => ((out += s), true) } as never, { write: () => true } as never);
       expect(code).toBe(0);
     } finally {
       delete process.env.USAGE_AGY_BIN;

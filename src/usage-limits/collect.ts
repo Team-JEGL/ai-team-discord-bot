@@ -5,7 +5,7 @@
  * over with `fromCache: true` and their original `lastSuccessAt`.
  */
 import { QueryError } from './proc.js';
-import { TOOL_IDS, TOOL_NAMES, USAGE_SCHEMA_VERSION, usageReportSchema, type ToolId, type ToolUsage, type UsageReport } from './schema.js';
+import { TOOL_IDS, TOOL_NAMES, USAGE_SCHEMA_VERSION, usageReportSchema, type LimitWindow, type ToolId, type ToolUsage, type UsageReport } from './schema.js';
 import { CLAUDE_SOURCE, AGY_SOURCE, CODEX_SOURCE, fetchTool, toolVersion, type ToolDeps } from './tools.js';
 
 export type CollectOptions = { [K in keyof ToolDeps]?: ToolDeps[K] | undefined } & {
@@ -15,6 +15,12 @@ export type CollectOptions = { [K in keyof ToolDeps]?: ToolDeps[K] | undefined }
 };
 
 const SOURCES = { codex: CODEX_SOURCE, agy: AGY_SOURCE, claude: CLAUDE_SOURCE } as const;
+
+/** A cached window whose reset time has passed no longer describes current usage: its figures are withheld. */
+export function expireIfReset(w: LimitWindow, now: Date): LimitWindow {
+  if (w.resetsAt === null || Date.parse(w.resetsAt) > now.getTime()) return w;
+  return { ...w, usedPercent: null, remainingPercent: null, used: null, limit: null, limitReached: null, expired: true };
+}
 
 /** A failure reason safe to show anywhere: our own fixed texts only, bounded. */
 export function sanitizeError(err: unknown): string {
@@ -32,6 +38,10 @@ export function defaultDeps(o: CollectOptions = {}): ToolDeps {
     codexRead: o.codexRead,
     agyRead: o.agyRead,
     version: o.version,
+    claudeStoreFile: o.claudeStoreFile,
+    cezarUrl: o.cezarUrl,
+    claudeConfigDir: o.claudeConfigDir,
+    cezarRead: o.cezarRead,
   };
 }
 
@@ -40,7 +50,8 @@ async function collectTool(tool: ToolId, deps: ToolDeps, previous: ToolUsage | u
   const fetchedAt = deps.now().toISOString();
   const base = { tool, displayName: TOOL_NAMES[tool], fetchedAt, cliVersion: version };
   if (result.ok) {
-    return { ...base, ...result.r, lastSuccessAt: result.r.status === 'OK' ? fetchedAt : null, fromCache: false, error: null };
+    const { lastSuccessAt, ...r } = result.r;
+    return { ...base, ...r, lastSuccessAt: lastSuccessAt !== undefined ? lastSuccessAt : r.status === 'OK' ? fetchedAt : null, fromCache: false, error: null };
   }
   const error = sanitizeError(result.e);
   const cached = previous && previous.lastSuccessAt && previous.limits.length > 0 ? previous : undefined;
@@ -52,7 +63,7 @@ async function collectTool(tool: ToolId, deps: ToolDeps, previous: ToolUsage | u
     source: cached?.source ?? SOURCES[tool],
     plan: cached?.plan ?? null,
     usageAllowed: cached?.usageAllowed ?? null,
-    limits: cached?.limits ?? [],
+    limits: (cached?.limits ?? []).map((w) => expireIfReset(w, deps.now())),
     error,
     notes: cached ? [`조회 실패 — 아래 수치는 마지막 성공 조회(${cached.lastSuccessAt}) 캐시`] : [],
   };

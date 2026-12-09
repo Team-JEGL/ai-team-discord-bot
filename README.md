@@ -19,7 +19,7 @@ All commands are guild slash commands, owner-only, accepted only in the nine con
 
 ### Not available from the official API (shown as "확인 불가", never estimated)
 
-- Claude Code subscription usage % (no official token-free source: shown as **N/A**); absolute usage / limit numbers for every tool (no source reports them). Codex and agy usage % come from their own CLIs, not from Cezar ([docs/usage-limits.md](docs/usage-limits.md)).
+- Claude Code usage % comes from observations (Cezar task records' `rate_limit_event`, status-line wrapper) with their time and validity — expired windows are not shown as current; absolute usage / limit numbers for every tool (no source reports them). Codex and agy usage % come from their own CLIs, not from Cezar ([docs/usage-limits.md](docs/usage-limits.md)).
 - Token usage via Cezar; provider usage windows are internal to Cezar (no HTTP route). Only limits Cezar recorded on a task (`usageLimitHolds`, `autoResumeAt`), a running task's `liveUsage.limits` and the manager's `resumeAt` are shown; reset times only when Cezar states them.
 - Test results of a task, deployment failures, GitHub authentication errors as such (only indirectly via the manager snapshot's `prsUnavailable` / `pr-checks-failing`).
 - Commit links (task commits may be unpushed local SHAs; the branch is shown instead); PR merge time (the merge card has no decision timestamp; the daily report counts by proposal time and says so); "next plan" (derived from queued tasks only).
