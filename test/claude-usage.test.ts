@@ -15,13 +15,14 @@ import {
 } from '../src/usage-limits/claude-store.js';
 import { readCezarClaudeObservation } from '../src/usage-limits/cezar-claude.js';
 import { collectSubscriptionUsage } from '../src/usage-limits/collect.js';
-import { install, uninstall, wrapperCommand } from '../src/usage-limits/install-statusline.js';
+import { main as installerMain, install, uninstall, wrapperCommand } from '../src/usage-limits/install-statusline.js';
 import { resolveExecutable } from '../src/usage-limits/proc.js';
 import { usageReportSchema } from '../src/usage-limits/schema.js';
 import { runWrapper } from '../src/usage-limits/statusline.js';
 import { renderToolEmbed } from '../src/features/operations/subscription.js';
 
 const NOW = new Date('2026-12-08T23:40:00.000Z'); // 08:40 KST
+const PROFILE = 'synthetic-claude-profile';
 const ACC = claudeAccountKey('/home/test/.claude');
 const OTHER = claudeAccountKey('/home/test/.claude-work');
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'claude-usage-'));
@@ -53,6 +54,7 @@ const liveUsage = (at: string, five: number, week: number) => ({
 
 const obs = (source: ClaudeObservation['source'], at: string, five: number, reset = '2026-12-09T03:20:00.000Z', accountKey = ACC): ClaudeObservation => ({
   source,
+  ...(source === 'cezar-run' ? { cezarProfile: PROFILE } : {}),
   accountKey,
   observedAt: iso(at),
   windows: { five_hour: { usedPercent: five, resetsAt: iso(reset) } },
@@ -76,7 +78,7 @@ describe('Claude observations — parsing', () => {
   });
 
   it('Cezar liveUsage: converts utilization 0..1 to percent', () => {
-    const o = fromCezarLiveUsage(liveUsage('2026-12-08T23:36:41.308Z', 0.85, 0.65), ACC)!;
+    const o = fromCezarLiveUsage(liveUsage('2026-12-08T23:36:41.308Z', 0.85, 0.65), ACC, PROFILE)!;
     expect(o.source).toBe('cezar-run');
     expect(o.observedAt).toBe('2026-12-08T23:36:41.308Z');
     expect(o.windows).toEqual({ five_hour: { usedPercent: 85, resetsAt: '2026-12-09T03:20:00.000Z' }, seven_day: { usedPercent: 65, resetsAt: '2026-12-13T07:00:00.000Z' } });
@@ -95,11 +97,11 @@ describe('Claude observations — parsing', () => {
     ['not an object', 'rate_limit_event'],
     ['null', null],
   ])('Cezar liveUsage with an unexpected shape is dropped, not guessed: %s', (_name, input) => {
-    expect(fromCezarLiveUsage(input, ACC)).toBeNull();
+    expect(fromCezarLiveUsage(input, ACC, PROFILE)).toBeNull();
   });
 
   it('keeps the valid windows when only some changed shape', () => {
-    const o = fromCezarLiveUsage({ at: '2026-12-08T23:00:00Z', limits: [{ window: 'five_hour', utilization: 2, resetsAt: '2026-12-09T03:20:00Z' }, { window: 'seven_day', utilization: 0.4, resetsAt: '2026-12-13T07:00:00Z' }, { window: 'opus_weekly', utilization: 0.1, resetsAt: '2026-12-13T07:00:00Z' }] }, ACC)!;
+    const o = fromCezarLiveUsage({ at: '2026-12-08T23:00:00Z', limits: [{ window: 'five_hour', utilization: 2, resetsAt: '2026-12-09T03:20:00Z' }, { window: 'seven_day', utilization: 0.4, resetsAt: '2026-12-13T07:00:00Z' }, { window: 'opus_weekly', utilization: 0.1, resetsAt: '2026-12-13T07:00:00Z' }] }, ACC, PROFILE)!;
     expect(Object.keys(o.windows)).toEqual(['seven_day']);
   });
 
@@ -184,20 +186,20 @@ describe('Claude observations — merge', () => {
   const store = (...o: ClaudeObservation[]) => ({ schemaVersion: 1 as const, updatedAt: NOW.toISOString(), observations: Object.fromEntries(o.map((x) => [`${x.source}|${x.accountKey}|${x.observedAt}`, x])) });
 
   it('takes the newest valid observation per window, for the same account only', () => {
-    const m = mergeObservations(store(obs('cezar-run', '2026-12-08T23:00:00Z', 50), obs('statusline', '2026-12-08T23:30:00Z', 60), obs('cezar-run', '2026-12-08T23:35:00Z', 99, undefined, OTHER)), ACC, NOW);
+    const m = mergeObservations(store(obs('cezar-run', '2026-12-08T23:00:00Z', 50), obs('statusline', '2026-12-08T23:30:00Z', 60), obs('cezar-run', '2026-12-08T23:35:00Z', 99, undefined, OTHER)), ACC, NOW, PROFILE);
     expect(m.five_hour).toMatchObject({ usedPercent: 60, source: 'statusline', expired: false });
     expect(m.seven_day).toBeUndefined();
   });
 
   it('a valid older observation beats a newer one whose window already reset', () => {
-    const m = mergeObservations(store(obs('cezar-run', '2026-12-08T23:00:00Z', 50), obs('statusline', '2026-12-08T23:30:00Z', 90, '2026-12-08T23:35:00Z')), ACC, NOW);
+    const m = mergeObservations(store(obs('cezar-run', '2026-12-08T23:00:00Z', 50), obs('statusline', '2026-12-08T23:30:00Z', 90, '2026-12-08T23:35:00Z')), ACC, NOW, PROFILE);
     expect(m.five_hour).toMatchObject({ usedPercent: 50, source: 'cezar-run', expired: false });
   });
 
   it('flags expired when every observation of a window has reset; ties prefer the primary source', () => {
-    const m = mergeObservations(store(obs('cezar-run', '2026-12-08T20:00:00Z', 70, '2026-12-08T22:20:00Z')), ACC, NOW);
+    const m = mergeObservations(store(obs('cezar-run', '2026-12-08T20:00:00Z', 70, '2026-12-08T22:20:00Z')), ACC, NOW, PROFILE);
     expect(m.five_hour).toMatchObject({ expired: true, usedPercent: 70 });
-    const tie = mergeObservations(store(obs('statusline', '2026-12-08T23:00:00Z', 1), obs('cezar-run', '2026-12-08T23:00:00Z', 2)), ACC, NOW);
+    const tie = mergeObservations(store(obs('statusline', '2026-12-08T23:00:00Z', 1), obs('cezar-run', '2026-12-08T23:00:00Z', 2)), ACC, NOW, PROFILE);
     expect(tie.five_hour!.source).toBe('cezar-run');
   });
 });
@@ -209,12 +211,13 @@ describe('Claude collector — primary (Cezar) and secondary (status line)', () 
     version: async () => '2.1.337',
     claudeStoreFile: file,
     claudeConfigDir: '/home/test/.claude',
+    cezarClaudeProfile: PROFILE,
     ...over,
   });
 
   it('OK from the primary source; the observation is persisted; figures, source and time are shown', async () => {
     const file = path.join(tmp(), 'obs.json');
-    const r = await collectSubscriptionUsage(base(file, { cezarRead: async (k: string) => fromCezarLiveUsage(liveUsage('2026-12-08T23:36:41.308Z', 0.85, 0.65), k) }));
+    const r = await collectSubscriptionUsage(base(file, { cezarRead: async (k: string) => fromCezarLiveUsage(liveUsage('2026-12-08T23:36:41.308Z', 0.85, 0.65), k, PROFILE) }));
     usageReportSchema.parse(r);
     const c = r.tools[0]!;
     expect(c).toMatchObject({ status: 'OK', lastSuccessAt: '2026-12-08T23:36:41.308Z', fetchedAt: NOW.toISOString(), fromCache: false });
@@ -245,11 +248,28 @@ describe('Claude collector — primary (Cezar) and secondary (status line)', () 
   it('a newer valid primary observation wins over an older status-line one (and vice versa)', async () => {
     const file = path.join(tmp(), 'obs.json');
     await recordObservation(file, fromStatusline(statuslineInput(30, 40), new Date('2026-12-08T23:20:00Z'), ACC)!, NOW);
-    const r = await collectSubscriptionUsage(base(file, { cezarRead: async (k: string) => fromCezarLiveUsage(liveUsage('2026-12-08T23:30:00Z', 0.5, 0.45), k) }));
+    const r = await collectSubscriptionUsage(base(file, { cezarRead: async (k: string) => fromCezarLiveUsage(liveUsage('2026-12-08T23:30:00Z', 0.5, 0.45), k, PROFILE) }));
     expect(r.tools[0]!.limits[0]!.usedPercent).toBe(50);
     await recordObservation(file, fromStatusline(statuslineInput(52, 46), new Date('2026-12-08T23:38:00Z'), ACC)!, NOW);
     const r2 = await collectSubscriptionUsage(base(file, { cezarRead: async () => null }));
     expect(r2.tools[0]!.limits[0]!.usedPercent).toBe(52);
+  });
+
+  it('rejects mismatched observations and ignores old Cezar records without provenance', async () => {
+    const file = path.join(tmp(), 'obs.json');
+    const foreign = obs('cezar-run', '2026-12-08T23:36:00Z', 97, undefined, OTHER);
+    const legacy = { ...foreign, accountKey: ACC, cezarProfile: undefined };
+    fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, observations: { old: legacy } }));
+    const report = await collectSubscriptionUsage(base(file, { cezarRead: async () => foreign }));
+    expect(report.tools[0]).toMatchObject({ status: 'N/A', limits: [] });
+    expect(readClaudeStore(file)?.observations).toEqual({});
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).observations).toEqual({ old: expect.any(Object) });
+
+    const otherProfile = { ...foreign, accountKey: ACC, cezarProfile: 'synthetic-other-profile' };
+    const emptyFile = path.join(tmp(), 'obs.json');
+    const mismatch = await collectSubscriptionUsage(base(emptyFile, { cezarRead: async () => otherProfile }));
+    expect(mismatch.tools[0]?.limits).toEqual([]);
+    expect(fs.existsSync(emptyFile)).toBe(false);
   });
 
   it('observations of another account are never used', async () => {
@@ -298,12 +318,13 @@ describe('Claude collector — primary (Cezar) and secondary (status line)', () 
     const r3 = await collectSubscriptionUsage(base(file, { cezarRead: async () => null }));
     expect(r3.tools[0]).toMatchObject({ status: 'UNKNOWN', error: 'Claude 관측 기록 파일 형식 오류' });
     // A corrupt file does not hide a fresh primary observation.
-    const r4 = await collectSubscriptionUsage(base(path.join(tmp(), 'ro', 'x.json'), { cezarRead: async (k: string) => fromCezarLiveUsage(liveUsage('2026-12-08T23:30:00Z', 0.5, 0.45), k) }));
+    const r4 = await collectSubscriptionUsage(base(path.join(tmp(), 'ro', 'x.json'), { cezarRead: async (k: string) => fromCezarLiveUsage(liveUsage('2026-12-08T23:30:00Z', 0.5, 0.45), k, PROFILE) }));
     expect(r4.tools[0]!.status).toBe('OK');
   });
 });
 
 describe('Cezar reader (primary source)', () => {
+  const step = (profileId: string) => ({ backend: 'claude', profileId, startedAt: '2026-12-08T21:00:00Z', status: 'done' });
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
   function fakeCezar(records: Record<string, unknown>, index?: unknown) {
@@ -321,32 +342,35 @@ describe('Cezar reader (primary source)', () => {
 
   it('picks the newest Claude observation, ignores other runners, uses GET only', async () => {
     const { f, calls } = fakeCezar({
-      a: { runner: 'claude', liveUsage: liveUsage('2026-12-08T22:00:00Z', 0.3, 0.6) },
+      a: { runner: 'claude', steps: [step(PROFILE)], liveUsage: liveUsage('2026-12-08T22:00:00Z', 0.3, 0.6) },
       b: { runner: 'codex', liveUsage: liveUsage('2026-12-08T23:59:00Z', 0.99, 0.99) },
-      c: { runner: 'claude', liveUsage: liveUsage('2026-12-08T23:30:00Z', 0.8, 0.65) },
-      d: { runner: 'claude', liveUsage: null },
+      c: { runner: 'claude', steps: [step(PROFILE)], liveUsage: liveUsage('2026-12-08T23:30:00Z', 0.8, 0.65) },
+      unverified: { runner: 'claude', liveUsage: liveUsage('2026-12-08T23:54:00Z', 0.96, 0.96) },
+      other: { runner: 'claude', agentProfile: PROFILE, steps: [step('synthetic-other-profile')], liveUsage: liveUsage('2026-12-08T23:55:00Z', 0.97, 0.97) },
+      mixed: { runner: 'claude', steps: [step('synthetic-other-profile'), step(PROFILE)], liveUsage: liveUsage('2026-12-08T23:56:00Z', 0.98, 0.98) },
+      d: { runner: 'claude', steps: [step(PROFILE)], liveUsage: null },
     });
-    const o = await readCezarClaudeObservation({ baseUrl: 'http://127.0.0.1:4321', accountKey: ACC, fetchImpl: f });
+    const o = await readCezarClaudeObservation({ baseUrl: 'http://127.0.0.1:4321', accountKey: ACC, claudeProfile: PROFILE, fetchImpl: f });
     expect(o!.observedAt).toBe('2026-12-08T23:30:00.000Z');
     expect(o!.windows.five_hour!.usedPercent).toBe(80);
     expect(calls.every((c) => c.startsWith('GET http://127.0.0.1:4321/api/v1/'))).toBe(true);
   });
 
   it('rejects non-loopback addresses and malformed answers', async () => {
-    await expect(readCezarClaudeObservation({ baseUrl: 'https://example.com', accountKey: ACC })).rejects.toThrow('루프백만 허용');
+    await expect(readCezarClaudeObservation({ baseUrl: 'https://example.com', accountKey: ACC, claudeProfile: PROFILE })).rejects.toThrow('루프백만 허용');
     const bad = fakeCezar({}, { items: [] });
-    await expect(readCezarClaudeObservation({ baseUrl: 'http://127.0.0.1:4321/api/v1', accountKey: ACC, fetchImpl: bad.f })).rejects.toThrow('runs-index 형식 오류');
+    await expect(readCezarClaudeObservation({ baseUrl: 'http://127.0.0.1:4321/api/v1', accountKey: ACC, claudeProfile: PROFILE, fetchImpl: bad.f })).rejects.toThrow('runs-index 형식 오류');
     const none = fakeCezar({}, { runs: [{ projectId: 'p', id: 'gone' }] });
-    await expect(readCezarClaudeObservation({ baseUrl: 'http://127.0.0.1:4321', accountKey: ACC, fetchImpl: none.f })).rejects.toThrow('태스크 기록을 읽지 못함');
+    await expect(readCezarClaudeObservation({ baseUrl: 'http://127.0.0.1:4321', accountKey: ACC, claudeProfile: PROFILE, fetchImpl: none.f })).rejects.toThrow('태스크 기록을 읽지 못함');
     const down = (async () => {
       throw new Error('ECONNREFUSED');
     }) as unknown as typeof fetch;
-    await expect(readCezarClaudeObservation({ baseUrl: 'http://127.0.0.1:4321', accountKey: ACC, fetchImpl: down })).rejects.toThrow('Cezar API 응답 없음');
+    await expect(readCezarClaudeObservation({ baseUrl: 'http://127.0.0.1:4321', accountKey: ACC, claudeProfile: PROFILE, fetchImpl: down })).rejects.toThrow('Cezar API 응답 없음');
   });
 
   it('a changed liveUsage shape yields no observation (null), not an error', async () => {
-    const { f } = fakeCezar({ a: { runner: 'claude', liveUsage: { at: '2026-12-08T23:00:00Z', limits: [{ window: 'five_hour', utilization: 85, resetsAt: '2026-12-09T03:20:00Z' }] } } });
-    expect(await readCezarClaudeObservation({ baseUrl: 'http://127.0.0.1:4321', accountKey: ACC, fetchImpl: f })).toBeNull();
+    const { f } = fakeCezar({ a: { runner: 'claude', steps: [step(PROFILE)], liveUsage: { at: '2026-12-08T23:00:00Z', limits: [{ window: 'five_hour', utilization: 85, resetsAt: '2026-12-09T03:20:00Z' }] } } });
+    expect(await readCezarClaudeObservation({ baseUrl: 'http://127.0.0.1:4321', accountKey: ACC, claudeProfile: PROFILE, fetchImpl: f })).toBeNull();
   });
 });
 
@@ -393,8 +417,9 @@ describe('status-line installer', () => {
     const o = setup(before);
     const now = new Date(2026, 11, 9, 9, 0, 0);
     const r = install({ ...o, now });
-    expect(r).toMatchObject({ action: 'installed', backup: `${o.settingsFile}.bak-20261209-090000`, previousCommand: '~/.claude/my-line.sh' });
+    expect(r).toMatchObject({ action: 'installed', backup: `${o.settingsFile}.bak-20261209-090000`, hadPreviousCommand: true });
     expect(JSON.parse(fs.readFileSync(r.backup!, 'utf8'))).toEqual(before);
+    expect(fs.statSync(r.backup!).mode & 0o777).toBe(0o600);
     const after = JSON.parse(fs.readFileSync(o.settingsFile, 'utf8'));
     expect(after).toEqual({ ...before, statusLine: { type: 'command', command: o.command, padding: 2 } });
     expect(fs.statSync(o.settingsFile).mode & 0o777).toBe(0o644);
@@ -403,8 +428,30 @@ describe('status-line installer', () => {
     expect(install({ ...o, now }).action).toBe('already-installed');
     const u = uninstall({ ...o, now: new Date(2026, 11, 9, 9, 5, 0) });
     expect(u.action).toBe('uninstalled');
+    expect(fs.statSync(u.backup!).mode & 0o777).toBe(0o600);
     expect(JSON.parse(fs.readFileSync(o.settingsFile, 'utf8'))).toEqual(before);
     expect(fs.existsSync(o.originalFile)).toBe(false);
+  });
+
+  it.each([{ args: [] }, { args: ['--dry-run'] }, { args: ['--uninstall', '--dry-run'] }, { args: ['--uninstall'] }])('never prints the previous command with options $args', ({ args }) => {
+    const secret = 'sk-synthetic-statusline-secret';
+    const o = setup({ statusLine: { type: 'command', command: `some-command --token ${secret}` } });
+    const wrapper = path.join(o.d, 'wrapper.js');
+    fs.writeFileSync(wrapper, '');
+    const previous = process.env.AI_USAGE_STATUSLINE_ORIGINAL;
+    process.env.AI_USAGE_STATUSLINE_ORIGINAL = o.originalFile;
+    try {
+      if (args.includes('--uninstall')) install({ ...o, command: wrapperCommand(process.execPath, wrapper) });
+      let out = '';
+      let err = '';
+      const result = installerMain(['--settings', o.settingsFile, '--wrapper', wrapper, ...args], { write: (s: string) => ((out += s), true) } as never, { write: (s: string) => ((err += s), true) } as never);
+      expect(result).toBe(0);
+      expect(out + err).not.toContain(secret);
+      expect(JSON.parse(out)).toMatchObject({ hadPreviousCommand: true, dryRun: args.includes('--dry-run') });
+    } finally {
+      if (previous === undefined) delete process.env.AI_USAGE_STATUSLINE_ORIGINAL;
+      else process.env.AI_USAGE_STATUSLINE_ORIGINAL = previous;
+    }
   });
 
   it('no previous status line: adds one, uninstall removes the key again', () => {

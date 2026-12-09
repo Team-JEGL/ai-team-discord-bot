@@ -1,13 +1,12 @@
 /**
  * `/usage` — subscription usage limits (Codex / Claude Code / agy) as Discord
  * embeds. Collection lives in `src/usage-limits` (no Discord dependency); this
- * file only caches the last report in SQLite (so a failed query can still show
- * the last successful figures, clearly marked) and renders it.
+ * file persists the last report in SQLite and renders fresh collection results.
  */
 import type { APIEmbed, APIEmbedField } from 'discord.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { safeText } from '../../discord/render.js';
-import { collectSubscriptionUsage, parseReport } from '../../usage-limits/collect.js';
+import { collectSubscriptionUsage, expireIfReset } from '../../usage-limits/collect.js';
 import type { LimitWindow, ToolUsage, UsageReport } from '../../usage-limits/schema.js';
 import { formatDuration, formatLocal } from './schedule.js';
 
@@ -22,15 +21,14 @@ CREATE TABLE IF NOT EXISTS ops_subscription_usage_cache (
 );
 `;
 
-export type SubscriptionCollector = (previous: UsageReport | undefined) => Promise<UsageReport>;
+export type SubscriptionCollector = () => Promise<UsageReport>;
 
 export function defaultSubscriptionCollector(
   cfg: { codexBin: string; agyBin: string; claudeBin: string; timeoutMs: number; claudeStateFile?: string | undefined; claudeConfigDir?: string | undefined },
   cezarUrl?: string,
 ): SubscriptionCollector {
-  return (previous) =>
+  return () =>
     collectSubscriptionUsage({
-      previous,
       codexBin: cfg.codexBin,
       agyBin: cfg.agyBin,
       claudeBin: cfg.claudeBin,
@@ -57,19 +55,24 @@ export class SubscriptionUsageSource {
     private readonly minIntervalMs = 30_000,
   ) {
     db.exec(CACHE_SCHEMA);
-    const row = db.prepare('SELECT report FROM ops_subscription_usage_cache WHERE id = 1').get() as { report?: unknown } | undefined;
-    this.last = parseReport(typeof row?.report === 'string' ? row.report : undefined);
-  }
-
-  /** The persisted report, if any (for tests / diagnostics). */
-  cached(): UsageReport | undefined {
-    return this.last;
   }
 
   get(): Promise<UsageReport> {
-    if (this.last && this.lastAt > 0 && this.now().getTime() - this.lastAt < this.minIntervalMs) return Promise.resolve(this.last);
+    const now = this.now();
+    if (this.last && now.getTime() - this.lastAt < this.minIntervalMs) {
+      return Promise.resolve({
+        ...this.last,
+        tools: this.last.tools.map((tool) => {
+          const limits = tool.limits.map((w) => expireIfReset(w, now));
+          if (tool.status === 'OK' && limits.every((w) => w.usedPercent === null)) {
+            return { ...tool, limits, status: 'UNKNOWN', error: 'USAGE_WINDOW_EXPIRED' };
+          }
+          return { ...tool, limits };
+        }),
+      });
+    }
     if (this.inflight) return this.inflight;
-    this.inflight = this.collect(this.last)
+    this.inflight = this.collect()
       .then((r) => {
         this.last = r;
         this.lastAt = this.now().getTime();
@@ -121,7 +124,7 @@ function windowField(w: LimitWindow, now: Date): APIEmbedField {
   return {
     name: safeText(`${w.label} · ${scope}`, 256),
     value: safeText(
-      [`${progressBar(w.usedPercent)} ${pct(w.usedPercent)}${reached}`, `사용 ${pct(w.usedPercent)} · 잔여 ${pct(w.remainingPercent)}`, `사용량 / 한도: ${absolute}`, resetLine(w.resetsAt, now), observed]
+      [`${progressBar(w.usedPercent)} ${w.usedPercent === null ? 'UNKNOWN' : pct(w.usedPercent)}${reached}`, `사용 ${pct(w.usedPercent)} · 잔여 ${pct(w.remainingPercent)}`, `사용량 / 한도: ${absolute}`, resetLine(w.resetsAt, now), observed]
         .filter(Boolean)
         .join('\n'),
       1024,
@@ -155,8 +158,8 @@ function statusLine(t: ToolUsage): string {
     case 'UNKNOWN':
       return [
         `🟠 **UNKNOWN** · 조회 실패: ${t.error ?? '원인 미상'}`,
-        t.fromCache && t.lastSuccessAt ? `⚠️ 아래 수치는 **캐시** — 마지막 성공 조회 ${kst(t.lastSuccessAt)} 기준 (현재 값 아님)` : '캐시 없음 — 표시할 수치 없음',
-      ].join('\n');
+        t.fromCache && t.lastSuccessAt ? `⚠️ 아래 수치는 **캐시** — 마지막 성공 조회 ${kst(t.lastSuccessAt)} 기준 (현재 값 아님)` : t.limits.length === 0 ? '캐시 없음 — 표시할 수치 없음' : null,
+      ].filter(Boolean).join('\n');
   }
 }
 

@@ -4,13 +4,12 @@
  *
  * Prints one `UsageReport` (schema v1, see schema.ts) as JSON on stdout — the
  * interface for other consumers such as the Cezar manager. With `--cache`, the
- * previous report in that file backs failed tools (`fromCache: true`) and the
- * new report is written back (mode 600). Read-only: no model request is made.
+ * latest report is written to that file (mode 600). Read-only: no model request is made.
  * Exit 0 whenever a report was printed, even if some tools are UNKNOWN.
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { collectSubscriptionUsage, parseReport } from './collect.js';
+import { collectSubscriptionUsage } from './collect.js';
 import { TOOL_IDS, type ToolId } from './schema.js';
 import { isMain } from './main-guard.js';
 
@@ -58,17 +57,8 @@ export async function main(argv: string[], out = process.stdout, err = process.s
     err.write(`invalid --timeout\n${HELP}`);
     return 2;
   }
-  let previous;
-  if (cache) {
-    try {
-      previous = parseReport(fs.readFileSync(cache, 'utf8'));
-    } catch {
-      previous = undefined;
-    }
-  }
   const report = await collectSubscriptionUsage({
     tools,
-    previous,
     timeoutMs,
     codexBin: process.env.USAGE_CODEX_BIN || undefined,
     agyBin: process.env.USAGE_AGY_BIN || undefined,
@@ -81,7 +71,7 @@ export async function main(argv: string[], out = process.stdout, err = process.s
     try {
       fs.mkdirSync(path.dirname(cache), { recursive: true, mode: 0o700 });
       const tmp = `${cache}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, text, { mode: 0o600 });
+      fs.writeFileSync(tmp, text, { mode: 0o600, flag: 'wx' });
       fs.renameSync(tmp, cache);
     } catch {
       err.write('cache write failed\n');

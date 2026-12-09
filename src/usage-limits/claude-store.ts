@@ -10,8 +10,8 @@
  * Writes take an exclusive lock file (`<file>.lock`, O_EXCL, stale after 10 s) and
  * replace the file atomically (temp file + rename), so concurrent sessions and the bot
  * never see or produce a torn file. A slot is only replaced by a newer observation.
- * Only numbers, ISO times, the source name and an account key are stored — no
- * session id, path, transcript, model text, account id or credential.
+ * Stores numbers, ISO times, the source, a directory-derived key and, for Cezar
+ * observations, the verified profile ID. Session IDs, transcripts and credentials are omitted.
  *
  * Account key: a short SHA-256 of the Claude Code configuration directory the
  * numbers belong to (`CLAUDE_CONFIG_DIR`, default `~/.claude`) — one login per
@@ -40,6 +40,8 @@ export interface ClaudeObservation {
   source: ObservationSource;
   /** See `claudeAccountKey`. */
   accountKey: string;
+  /** Explicitly configured Cezar profile verified against the executed steps. */
+  cezarProfile?: string;
   /** When the source saw these numbers (ISO). */
   observedAt: string;
   windows: Partial<Record<ClaudeWindowKey, ObservedWindow>>;
@@ -67,7 +69,8 @@ export function defaultClaudeStorePath(env: NodeJS.ProcessEnv = process.env): st
 }
 
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-const clampPct = (n: number) => Math.round(Math.min(100, Math.max(0, n)) * 10) / 10;
+const roundPct = (n: number) => Math.round(n * 10) / 10;
+export const isCezarProfile = (v: unknown): v is string => typeof v === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(v);
 
 function isoOrNull(v: unknown): string | null {
   if (typeof v !== 'string') return null;
@@ -87,8 +90,8 @@ export function fromStatusline(input: unknown, now: Date, accountKey: string): C
     const used = num((w as Record<string, unknown>).used_percentage);
     const resets = num((w as Record<string, unknown>).resets_at);
     // Both fields are required: without a reset time the value could never be expired.
-    if (used === null || used < 0 || used > 100 || resets === null || resets <= 0) continue;
-    windows[key] = { usedPercent: clampPct(used), resetsAt: new Date(resets * 1000).toISOString() };
+    if (used === null || used < 0 || used > 100 || resets === null || resets <= 0 || resets > 8.64e12) continue;
+    windows[key] = { usedPercent: roundPct(used), resetsAt: new Date(resets * 1000).toISOString() };
   }
   return Object.keys(windows).length > 0 ? { source: 'statusline', accountKey, observedAt: now.toISOString(), windows } : null;
 }
@@ -99,8 +102,8 @@ export function fromStatusline(input: unknown, now: Date, accountKey: string): C
  * anything off-shape is dropped rather than guessed: unknown window names, utilization outside
  * 0..1, a missing or unparsable reset time, a missing observation time.
  */
-export function fromCezarLiveUsage(liveUsage: unknown, accountKey: string): ClaudeObservation | null {
-  if (typeof liveUsage !== 'object' || liveUsage === null) return null;
+export function fromCezarLiveUsage(liveUsage: unknown, accountKey: string, cezarProfile: string): ClaudeObservation | null {
+  if (!isCezarProfile(cezarProfile) || typeof liveUsage !== 'object' || liveUsage === null) return null;
   const lu = liveUsage as { at?: unknown; limits?: unknown };
   const at = isoOrNull(lu.at);
   if (!at || !Array.isArray(lu.limits)) return null;
@@ -112,14 +115,14 @@ export function fromCezarLiveUsage(liveUsage: unknown, accountKey: string): Clau
     const u = num(utilization);
     const r = isoOrNull(resetsAt);
     if (u === null || u < 0 || u > 1 || r === null) continue;
-    windows[window] = { usedPercent: clampPct(u * 100), resetsAt: r };
+    windows[window] = { usedPercent: roundPct(u * 100), resetsAt: r };
   }
-  return Object.keys(windows).length > 0 ? { source: 'cezar-run', accountKey, observedAt: at, windows } : null;
+  return Object.keys(windows).length > 0 ? { source: 'cezar-run', accountKey, cezarProfile, observedAt: at, windows } : null;
 }
 
 function validObservation(o: unknown): ClaudeObservation | undefined {
   if (typeof o !== 'object' || o === null) return undefined;
-  const x = o as { source?: unknown; accountKey?: unknown; observedAt?: unknown; windows?: unknown };
+  const x = o as { source?: unknown; cezarProfile?: unknown; accountKey?: unknown; observedAt?: unknown; windows?: unknown };
   const observedAt = isoOrNull(x.observedAt);
   const source = OBSERVATION_SOURCES.find((s) => s === x.source);
   if (!source || typeof x.accountKey !== 'string' || !/^[0-9a-f]{16}$/.test(x.accountKey) || !observedAt || typeof x.windows !== 'object' || x.windows === null) return undefined;
@@ -129,8 +132,13 @@ function validObservation(o: unknown): ClaudeObservation | undefined {
     if (typeof w !== 'object' || w === null) continue;
     const used = num((w as Record<string, unknown>).usedPercent);
     const r = isoOrNull((w as Record<string, unknown>).resetsAt);
-    if (used === null || r === null) continue;
-    windows[key] = { usedPercent: clampPct(used), resetsAt: r };
+    if (used === null || used < 0 || used > 100 || r === null) continue;
+    windows[key] = { usedPercent: roundPct(used), resetsAt: r };
+  }
+  if (Object.keys(windows).length === 0) return undefined;
+  if (source === 'cezar-run') {
+    if (!isCezarProfile(x.cezarProfile)) return undefined;
+    return { source, accountKey: x.accountKey, cezarProfile: x.cezarProfile, observedAt, windows };
   }
   return { source, accountKey: x.accountKey, observedAt, windows };
 }
@@ -204,6 +212,8 @@ export async function withLock(file: string, fn: () => void, waitMs = 1_000, sta
  * Returns `true` when written, `false` when skipped (older) or the lock was not obtained.
  */
 export async function recordObservation(file: string, obs: ClaudeObservation, now: Date = new Date(), waitMs = 1_000): Promise<boolean> {
+  const valid = validObservation(obs);
+  if (!valid) return false;
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   let written = false;
   const locked = await withLock(
@@ -215,12 +225,12 @@ export async function recordObservation(file: string, obs: ClaudeObservation, no
       } catch {
         current = undefined; // a corrupt file is replaced by a valid one
       }
-      const prev = current?.observations[slotKey(obs)];
-      if (prev && Date.parse(prev.observedAt) >= Date.parse(obs.observedAt)) return;
+      const prev = current?.observations[slotKey(valid)];
+      if (prev && prev.cezarProfile === valid.cezarProfile && Date.parse(prev.observedAt) >= Date.parse(valid.observedAt)) return;
       const next: ClaudeStoreFile = {
         schemaVersion: CLAUDE_STORE_VERSION,
         updatedAt: now.toISOString(),
-        observations: { ...(current?.observations ?? {}), [slotKey(obs)]: obs },
+        observations: { ...(current?.observations ?? {}), [slotKey(valid)]: valid },
       };
       const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
       fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
@@ -245,7 +255,7 @@ export interface MergedWindow extends ObservedWindow {
  * `expired` so it is never shown as current usage. Other accounts are ignored.
  * Ties on observation time prefer the primary source (`cezar-run`).
  */
-export function mergeObservations(store: ClaudeStoreFile | undefined, accountKey: string, now: Date): Partial<Record<ClaudeWindowKey, MergedWindow>> {
+export function mergeObservations(store: ClaudeStoreFile | undefined, accountKey: string, now: Date, cezarProfile?: string): Partial<Record<ClaudeWindowKey, MergedWindow>> {
   const out: Partial<Record<ClaudeWindowKey, MergedWindow>> = {};
   const rank = (m: MergedWindow) => [m.expired ? 0 : 1, Date.parse(m.observedAt), m.source === 'cezar-run' ? 1 : 0] as const;
   const better = (a: MergedWindow, b: MergedWindow) => {
@@ -255,6 +265,7 @@ export function mergeObservations(store: ClaudeStoreFile | undefined, accountKey
   };
   for (const o of Object.values(store?.observations ?? {})) {
     if (o.accountKey !== accountKey) continue;
+    if (o.source === 'cezar-run' && (!cezarProfile || o.cezarProfile !== cezarProfile)) continue;
     for (const key of ['five_hour', 'seven_day'] as const) {
       const w = o.windows[key];
       if (!w) continue;

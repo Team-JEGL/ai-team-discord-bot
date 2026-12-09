@@ -5,12 +5,13 @@
  * ends. Read-only: two kinds of GET on the loopback Cezar API, nothing else.
  */
 import { QueryError } from './proc.js';
-import { fromCezarLiveUsage, type ClaudeObservation } from './claude-store.js';
+import { fromCezarLiveUsage, isCezarProfile, type ClaudeObservation } from './claude-store.js';
 
 export interface CezarReadOptions {
   /** e.g. `http://127.0.0.1:4321` (with or without `/api/v1`). Loopback only. */
   baseUrl: string;
   accountKey: string;
+  claudeProfile?: string | undefined;
   timeoutMs?: number;
   /** How many most recently active runs to inspect. */
   maxRuns?: number;
@@ -33,7 +34,7 @@ function apiBase(baseUrl: string): string {
 async function getJson(f: typeof fetch, url: string, timeoutMs: number): Promise<unknown> {
   let res: Response;
   try {
-    res = await f(url, { method: 'GET', signal: AbortSignal.timeout(timeoutMs), headers: { accept: 'application/json' } });
+    res = await f(url, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(timeoutMs), headers: { accept: 'application/json' } });
   } catch {
     throw new QueryError('Cezar API 응답 없음');
   }
@@ -45,8 +46,28 @@ async function getJson(f: typeof fetch, url: string, timeoutMs: number): Promise
   }
 }
 
+/** liveUsage is run-level. All started agent steps must have used the mapped profile. */
+function latestMatchingStep(record: unknown, profile: string): { liveUsage: unknown; startedAt: number } | undefined {
+  if (typeof record !== 'object' || record === null) return undefined;
+  const { runner, steps, liveUsage } = record as { runner?: unknown; steps?: unknown; liveUsage?: unknown };
+  if (runner !== 'claude' || !Array.isArray(steps)) return undefined;
+  let startedAt = -Infinity;
+  for (const step of steps) {
+    if (typeof step !== 'object' || step === null) return undefined;
+    if (step.kind === 'check') continue;
+    if (step.startedAt === undefined && (step.status === 'pending' || step.status === 'skipped')) continue;
+    if (typeof step.startedAt !== 'string' || step.backend !== 'claude' || step.profileId !== profile) return undefined;
+    const at = Date.parse(step.startedAt);
+    if (!Number.isFinite(at)) return undefined;
+    startedAt = Math.max(startedAt, at);
+  }
+  return Number.isFinite(startedAt) ? { liveUsage, startedAt } : undefined;
+}
+
 /** The newest Claude observation among the most recently active Cezar runs, or `null` when none carries one. */
 export async function readCezarClaudeObservation(o: CezarReadOptions): Promise<ClaudeObservation | null> {
+  const profile = o.claudeProfile;
+  if (!isCezarProfile(profile)) return null;
   const f = o.fetchImpl ?? fetch;
   const base = apiBase(o.baseUrl);
   const timeoutMs = o.timeoutMs ?? 10_000;
@@ -69,9 +90,12 @@ export async function readCezarClaudeObservation(o: CezarReadOptions): Promise<C
         failures++;
         return;
       }
-      if (typeof rec !== 'object' || rec === null || (rec as { runner?: unknown }).runner !== 'claude') return;
-      const obs = fromCezarLiveUsage((rec as { liveUsage?: unknown }).liveUsage, o.accountKey);
-      if (obs && (!best || Date.parse(obs.observedAt) > Date.parse(best.observedAt))) best = obs;
+      const step = latestMatchingStep(rec, profile);
+      if (!step) return;
+      const obs = fromCezarLiveUsage(step.liveUsage, o.accountKey, profile);
+      if (!obs) return;
+      const observedAt = Date.parse(obs.observedAt);
+      if (observedAt >= step.startedAt && (!best || observedAt > Date.parse(best.observedAt))) best = obs;
     }),
   );
   if (!best && recent.length > 0 && failures === recent.length) throw new QueryError('Cezar 태스크 기록을 읽지 못함');
