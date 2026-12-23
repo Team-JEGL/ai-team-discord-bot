@@ -29,6 +29,8 @@ export interface ApprovalRuntimeOptions {
   managerId: string;
   fetchImpl?: typeof fetch;
   streamBackoffMs?: { min: number; max: number };
+  /** Clock for approval expiry; defaults to the real clock (tests pin it). */
+  now?: () => Date;
   /** Feature modules that also consume the workspace stream (one shared SSE connection). */
   listeners?: () => readonly StreamListener[];
 }
@@ -61,6 +63,7 @@ export class ApprovalRuntime {
       cezarPublicUrl: o.config.cezar.publicUrl,
       maxAgeMs: o.config.approvalMaxAgeMs,
       historyPages: o.config.historyPages,
+      ...(o.now ? { now: o.now } : {}),
     });
     this.stream = new EventStream({
       url: `${o.config.cezar.apiUrl}/api/v1/workspace/events?slim=1`,
