@@ -1,0 +1,22 @@
+# Gitleaks configuration: default rules plus two narrowly scoped false-positive allowlists.
+[extend]
+useDefault = true
+
+# .env.example keeps empty values; discord-client-secret matches across the newline and
+# captures the NEXT key name (e.g. "DISCORD_DAILY_REPORT_CHANNEL_ID=") as the "secret".
+[[allowlists]]
+description = "Empty .env.example value followed by the next Discord key name"
+targetRules = ["discord-client-secret"]
+condition = "AND"
+paths = ['''^\.env\.example$''']
+regexTarget = "secret"
+regexes = ['''^DISCORD_[A-Z_]+_ID=$''']
+
+# Sequential hex dummy used to test that registered secrets are redacted.
+[[allowlists]]
+description = "Sequential hex dummy fixture in rereview test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^test/rereview\.test\.ts$''']
+regexTarget = "secret"
+regexes = ['''^abcdef0123456789abcdef0123456789$''']
